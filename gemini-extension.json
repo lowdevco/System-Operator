@@ -1,0 +1,17 @@
+{
+  "name": "system-operator",
+  "version": "0.1.0",
+  "description": "Hybrid local automation: routes CLI and browser tasks first, then drives native desktop GUIs via background-first accessibility trees and verified escalation.",
+  "contextFileName": "GEMINI.md",
+  "mcpServers": {
+    "desktop": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${extensionPath}/server",
+        "system-operator-mcp"
+      ]
+    }
+  }
+}

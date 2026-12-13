@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +15,7 @@ from .backends import get_default_backend
 from .backends.base import DesktopBackend
 from .models import (
     ActionResult,
+    BatchStep,
     CaptureMode,
     CaptureResult,
     CoordinateSpace,
@@ -27,9 +29,9 @@ from .snapshots import SnapshotResolutionError, SnapshotStore
 SERVER_INSTRUCTIONS = (
     "System Operator desktop GUI driver. Route CLI/file/data work to native terminal/file tools "
     "and web page DOM work to browser tools first. Use these tools ONLY for native desktop apps. "
-    "Workflow: 1) capture(mode='ax') first; 2) act with opaque snapshot_id:N handles in "
-    "delivery_mode='background'; 3) verify via read-back or fresh capture() at checkpoints; "
-    "4) climb to pixel or delivery_mode='foreground' only on explicit escalation signal."
+    "Workflow: 1) capture(mode='ax') first (stay in mode='ax' on text-only models); 2) act with "
+    "opaque snapshot_id:N handles in delivery_mode='background'; 3) verify via read-back or fresh "
+    "capture() at checkpoints; 4) climb to pixel or delivery_mode='foreground' only on explicit escalation signal."
 )
 
 
@@ -48,17 +50,36 @@ def _format_capture_payload(cap: CaptureResult) -> dict[str, Any]:
     return data
 
 
+def _text_only_mode() -> bool:
+    return os.environ.get("SYSTEM_OPERATOR_TEXT_ONLY", "0").strip() == "1"
+
+
+def _append_capture_image(
+    content: list[TextContent | ImageContent],
+    cap: CaptureResult | None,
+    payload_dict: dict[str, Any] | None = None,
+) -> None:
+    """Attach ImageContent when enabled, or annotate payload cleanly in text-only router mode."""
+    if cap is None or not cap.ok or not cap.image_base64 or cap.mode not in ("som", "vision"):
+        return
+    if _text_only_mode():
+        if payload_dict is not None:
+            payload_dict["image_omitted"] = "SYSTEM_OPERATOR_TEXT_ONLY=1"
+        return
+    content.append(
+        ImageContent(
+            type="image",
+            data=cap.image_base64,
+            mimeType=cap.image_mime_type,
+        )
+    )
+
+
 def _capture_to_tool_result(cap: CaptureResult) -> CallToolResult:
     data = _format_capture_payload(cap)
-    content: list[TextContent | ImageContent] = [_json_text(data)]
-    if cap.ok and cap.image_base64 and cap.mode in ("som", "vision"):
-        content.append(
-            ImageContent(
-                type="image",
-                data=cap.image_base64,
-                mimeType=cap.image_mime_type,
-            )
-        )
+    content: list[TextContent | ImageContent] = []
+    _append_capture_image(content, cap, data)
+    content.insert(0, _json_text(data))
     return CallToolResult(content=content, isError=False)
 
 
@@ -70,15 +91,9 @@ def _action_to_tool_result(
     if follow_up is not None:
         payload["capture_after"] = _format_capture_payload(follow_up)
 
-    content: list[TextContent | ImageContent] = [_json_text(payload)]
-    if follow_up is not None and follow_up.ok and follow_up.image_base64 and follow_up.mode in ("som", "vision"):
-        content.append(
-            ImageContent(
-                type="image",
-                data=follow_up.image_base64,
-                mimeType=follow_up.image_mime_type,
-            )
-        )
+    content: list[TextContent | ImageContent] = []
+    _append_capture_image(content, follow_up, payload.get("capture_after") if follow_up is not None else None)
+    content.insert(0, _json_text(payload))
     return CallToolResult(content=content, isError=False)
 
 
@@ -127,8 +142,11 @@ class DesktopRuntime:
         self.safety = safety or SafetyGuard()
         self.store = store or SnapshotStore()
         self.backend = backend or get_default_backend(safety=self.safety)
-        if backend is not None and safety is not None and hasattr(self.backend, "_safety"):
-            self.backend._safety = self.safety
+        if backend is not None and hasattr(self.backend, "_safety"):
+            if safety is not None:
+                self.backend._safety = self.safety
+            else:
+                self.safety = self.backend._safety
         self._tls = threading.local()
 
     def health_check(self) -> dict[str, Any]:
@@ -186,7 +204,13 @@ class DesktopRuntime:
                 message=f"Unsupported since='{since}'. Use since='latest' or omit it.",
             )
         if region is not None:
-            if len(region) != 4 or any(not isinstance(v, int) or isinstance(v, bool) for v in region) or region[2] <= 0 or region[3] <= 0:
+            if (
+                not isinstance(region, (list, tuple))
+                or len(region) != 4
+                or any(not isinstance(v, int) or isinstance(v, bool) for v in region)
+                or region[2] <= 0
+                or region[3] <= 0
+            ):
                 return CaptureResult(
                     ok=False,
                     mode=mode,
@@ -321,9 +345,9 @@ class DesktopRuntime:
         automation_id: str | None = None,
         role: str | None = None,
     ) -> list[Any]:
-        role_l = role.strip().lower() if role else None
-        aid_l = automation_id.strip().lower() if automation_id else None
-        name_l = name.strip().lower() if name else None
+        role_l = (role or "").strip().lower() or None
+        aid_l = (automation_id or "").strip().lower() or None
+        name_l = (name or "").strip().lower() or None
 
         pool = [e for e in elements if role_l is None or e.role.lower() == role_l]
         if aid_l:
@@ -355,7 +379,7 @@ class DesktopRuntime:
         """Resolve an opaque handle directly or lazily without superseding caller snapshots or resetting safety budgets."""
         if element is not None:
             return element, self._window_id_from_element(element, window_id)
-        if not any([name, automation_id, role]):
+        if not any([(name or "").strip(), (automation_id or "").strip(), (role or "").strip()]):
             if app is not None and window_id is None:
                 return None, self._resolve_window_id(app=app, window_id=None)
             return None, window_id
@@ -534,6 +558,17 @@ class DesktopRuntime:
         capture_after: bool = False,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
+        if not isinstance(value, str):
+            return (
+                ActionResult(
+                    ok=False,
+                    action="set_value",
+                    code="invalid_args",
+                    effect="suspected_noop",
+                    message="value must be a string.",
+                ),
+                None,
+            )
         resolved_win_box: list[str | None] = [self._window_id_from_element(element, window_id)]
 
         def _exec() -> ActionResult:
@@ -588,6 +623,17 @@ class DesktopRuntime:
         capture_after: bool = False,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
+        if not isinstance(text, str):
+            return (
+                ActionResult(
+                    ok=False,
+                    action="type_text",
+                    code="invalid_args",
+                    effect="suspected_noop",
+                    message="text must be a string.",
+                ),
+                None,
+            )
         resolved_win_box: list[str | None] = [
             self._window_id_from_element(element, window_id, coordinate_space, snapshot_id)
         ]
@@ -831,18 +877,18 @@ class DesktopRuntime:
         raise_window: bool = False,
     ) -> ActionResult:
         target_key = f"focus:{window_id or app or 'fg'}"
-        if raise_window:
-            try:
+        try:
+            if raise_window:
                 self.safety.before_mutation(target_key)
-            except SafetyViolation as exc:
-                return ActionResult(
-                    ok=False,
-                    action="focus_window",
-                    code=exc.code,
-                    effect="suspected_noop",
-                    message=exc.message,
-                )
-        res = self.backend.focus_window(app=app, window_id=window_id, raise_window=raise_window)
+            res = self.backend.focus_window(app=app, window_id=window_id, raise_window=raise_window)
+        except (SafetyViolation, SnapshotResolutionError) as exc:
+            res = ActionResult(
+                ok=False,
+                action="focus_window",
+                code=exc.code,
+                effect="suspected_noop",
+                message=exc.message,
+            )
         if raise_window:
             self.safety.record_effect(target_key, res.effect)
         return res
@@ -857,29 +903,48 @@ class DesktopRuntime:
         capture_after: bool = False,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
+        if not isinstance(program, str) or not program.strip():
+            return (
+                ActionResult(
+                    ok=False,
+                    action="launch_app",
+                    code="invalid_args",
+                    effect="suspected_noop",
+                    message="program must be a non-empty string.",
+                ),
+                None,
+            )
+        if args is not None and (not isinstance(args, list) or any(not isinstance(a, str) for a in args)):
+            return (
+                ActionResult(
+                    ok=False,
+                    action="launch_app",
+                    code="invalid_args",
+                    effect="suspected_noop",
+                    message="args must be a list of strings.",
+                ),
+                None,
+            )
         target_key = f"launch:{program}"
         try:
             self.safety.check_window_allowed(Path(program).name, app_hint or "")
             self.safety.check_text_input(" ".join([program, *(args or [])]))
             self.safety.before_mutation(target_key)
-        except SafetyViolation as exc:
-            return (
-                ActionResult(
-                    ok=False,
-                    action="launch_app",
-                    code=exc.code,
-                    effect="suspected_noop",
-                    message=exc.message,
-                ),
-                None,
+            res = self.backend.launch_app(
+                program=program,
+                args=args,
+                app_hint=app_hint,
+                wait_ms=wait_ms,
+                keep_background=keep_background,
             )
-        res = self.backend.launch_app(
-            program=program,
-            args=args,
-            app_hint=app_hint,
-            wait_ms=wait_ms,
-            keep_background=keep_background,
-        )
+        except (SafetyViolation, SnapshotResolutionError) as exc:
+            res = ActionResult(
+                ok=False,
+                action="launch_app",
+                code=exc.code,
+                effect="suspected_noop",
+                message=exc.message,
+            )
         self.safety.record_effect(target_key, res.effect)
         follow_up: CaptureResult | None = None
         if capture_after and res.ok:
@@ -899,20 +964,29 @@ class DesktopRuntime:
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
     ) -> ActionResult:
-        return self.backend.wait_for(
-            store=self.store,
-            window_id=window_id,
-            app=app,
-            text=text,
-            text_gone=text_gone,
-            visual_change=visual_change,
-            timeout_ms=timeout_ms,
-            poll_interval_ms=poll_interval_ms,
-        )
+        try:
+            return self.backend.wait_for(
+                store=self.store,
+                window_id=window_id,
+                app=app,
+                text=text,
+                text_gone=text_gone,
+                visual_change=visual_change,
+                timeout_ms=timeout_ms,
+                poll_interval_ms=poll_interval_ms,
+            )
+        except (SafetyViolation, SnapshotResolutionError) as exc:
+            return ActionResult(
+                ok=False,
+                action="wait_for",
+                code=exc.code,
+                effect="suspected_noop",
+                message=exc.message,
+            )
 
     def run_steps(
         self,
-        steps: list[dict[str, Any]],
+        steps: list[BatchStep | dict[str, Any]],
         observe_after: bool = True,
         window_id: str | None = None,
         capture_mode: CaptureMode = "ax",
@@ -944,7 +1018,8 @@ class DesktopRuntime:
             "drag": self.drag,
         }
 
-        for idx, step in enumerate(steps):
+        for idx, raw_step in enumerate(steps):
+            step = raw_step.model_dump() if isinstance(raw_step, BatchStep) else raw_step
             if not isinstance(step, dict):
                 results.append(
                     {
@@ -1081,11 +1156,9 @@ class DesktopRuntime:
         if final_cap is not None:
             summary["observation"] = _format_capture_payload(final_cap)
 
-        content: list[TextContent | ImageContent] = [_json_text(summary)]
-        if final_cap is not None and final_cap.ok and final_cap.image_base64 and final_cap.mode in ("som", "vision"):
-            content.append(
-                ImageContent(type="image", data=final_cap.image_base64, mimeType=final_cap.image_mime_type)
-            )
+        content: list[TextContent | ImageContent] = []
+        _append_capture_image(content, final_cap, summary.get("observation") if final_cap is not None else None)
+        content.insert(0, _json_text(summary))
         return CallToolResult(content=content, isError=False)
 
 
@@ -1443,7 +1516,7 @@ def create_server(
 
     @mcp.tool(annotations=mutating)
     def run_steps(
-        steps: list[dict[str, Any]],
+        steps: list[BatchStep],
         observe_after: bool = True,
         window_id: str | None = None,
         capture_mode: CaptureMode = "ax",

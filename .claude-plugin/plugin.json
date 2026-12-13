@@ -1,0 +1,13 @@
+{
+  "name": "system-operator",
+  "version": "0.1.0",
+  "description": "Hybrid local automation: routes CLI and browser tasks first, then drives native desktop GUIs via background-first accessibility trees and verified escalation.",
+  "author": {
+    "name": "lowdevco",
+    "url": "https://github.com/lowdevco"
+  },
+  "homepage": "https://github.com/lowdevco/system-operator",
+  "repository": "https://github.com/lowdevco/system-operator",
+  "license": "MIT",
+  "skills": "./skills/"
+}

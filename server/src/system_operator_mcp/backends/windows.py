@@ -390,7 +390,7 @@ class WindowsBackend(DesktopBackend):
 
         all_windows = enumerate_windows(include_minimized=True, check_elevation=False)
 
-        if app:
+        if app and app.strip():
             q = app.strip().lower()
             raw_matches = [
                 (idx, w) for idx, w in enumerate(all_windows)
@@ -729,7 +729,7 @@ class WindowsBackend(DesktopBackend):
         except Exception:
             return children, False, True
         had_error = False
-        while child is not None and len(children) < limit:
+        while child and len(children) < limit:
             children.append(child)
             try:
                 child = (
@@ -741,7 +741,7 @@ class WindowsBackend(DesktopBackend):
                 had_error = True
                 child = None
                 break
-        return children, child is not None, had_error
+        return children, bool(child), had_error
 
     def _collect_uia_elements(
         self,
@@ -1183,14 +1183,18 @@ class WindowsBackend(DesktopBackend):
         coordinate: list[int],
         coordinate_space: CoordinateSpace,
         snapshot_id: str | None,
+        window_id: str | None = None,
     ) -> tuple[int, int, WindowInfo | None]:
-        if len(coordinate) != 2:
+        if not isinstance(coordinate, (list, tuple)) or len(coordinate) != 2:
             raise SnapshotResolutionError("invalid_args", "coordinate must be [x, y].")
         if coordinate_space == "image":
-            mapped, rec = store.map_image_coordinate(coordinate, snapshot_id=snapshot_id)
+            mapped, rec = store.map_image_coordinate(coordinate, snapshot_id=snapshot_id, window_id=window_id)
             return mapped[0], mapped[1], rec.window
+        cx_raw, cy_raw = coordinate[0], coordinate[1]
+        if isinstance(cx_raw, bool) or isinstance(cy_raw, bool):
+            raise SnapshotResolutionError("invalid_args", "coordinate entries must be integers.")
         try:
-            return int(coordinate[0]), int(coordinate[1]), None
+            return int(cx_raw), int(cy_raw), None
         except (TypeError, ValueError) as exc:
             raise SnapshotResolutionError("invalid_args", "coordinate entries must be integers.") from exc
 
@@ -1223,13 +1227,16 @@ class WindowsBackend(DesktopBackend):
             target_win = rec.window
         else:
             assert coordinate is not None
-            hx, hy, img_win = self._resolve_coordinate(store, coordinate, coordinate_space, snapshot_id)
+            hx, hy, img_win = self._resolve_coordinate(
+                store, coordinate, coordinate_space, snapshot_id, window_id=window_id
+            )
             if window_id:
                 target_win, _, err = self.resolve_window(window_id=window_id)
-                if target_win is None and delivery_mode == "background":
+                if target_win is None:
                     return ActionResult(
                         ok=False,
                         action="hover",
+                        delivery_mode=delivery_mode,
                         code="not_found",
                         effect="suspected_noop",
                         message=err or "Window not found.",
@@ -1366,7 +1373,9 @@ class WindowsBackend(DesktopBackend):
             target_win = rec.window
         else:
             assert coordinate is not None
-            cx_map, cy_map, img_win = self._resolve_coordinate(store, coordinate, coordinate_space, snapshot_id)
+            cx_map, cy_map, img_win = self._resolve_coordinate(
+                store, coordinate, coordinate_space, snapshot_id, window_id=window_id
+            )
             coord_xy = (cx_map, cy_map)
             if window_id:
                 target_win, _, err = self.resolve_window(window_id=window_id)
@@ -1897,7 +1906,9 @@ class WindowsBackend(DesktopBackend):
             target_win = rec.window
         else:
             if coordinate is not None:
-                mx, my, img_win = self._resolve_coordinate(store, coordinate, coordinate_space, snapshot_id)
+                mx, my, img_win = self._resolve_coordinate(
+                    store, coordinate, coordinate_space, snapshot_id, window_id=window_id
+                )
                 mapped_coord = (mx, my)
             else:
                 img_win = None
@@ -2026,34 +2037,45 @@ class WindowsBackend(DesktopBackend):
             )
 
         # Read-back verification detects widgets that swallow synthetic keystrokes
-        if live_el is not None and after_val is not None and text and not is_password:
-            norm_text = text.replace("\r\n", "\n")
-            norm_after = after_val.replace("\r\n", "\n")
-            if norm_text in norm_after:
+        if live_el is not None and after_val is not None and not is_password:
+            if text:
+                norm_text = text.replace("\r\n", "\n")
+                norm_after = after_val.replace("\r\n", "\n")
+                if norm_text in norm_after:
+                    return ActionResult(
+                        ok=True,
+                        action="type_text",
+                        delivery_mode="foreground",
+                        effect="confirmed",
+                        verified=True,
+                        message="Typed text in foreground and verified via element read-back.",
+                        details={"after": after_val},
+                    )
+                if not press_enter and "\n" not in norm_text and after_val == before_val:
+                    return ActionResult(
+                        ok=False,
+                        action="type_text",
+                        delivery_mode="foreground",
+                        code="input_failed",
+                        effect="suspected_noop",
+                        message=(
+                            "Foreground typing completed, but element read-back remained unchanged (widget may ignore synthetic keystrokes)."
+                        ),
+                        escalation=EscalationHint(
+                            recommended="native_io",
+                            reason="Stop retrying GUI keystrokes on this widget; edit the backing file or use CLI/API instead.",
+                        ),
+                        details={"before": before_val, "after": after_val},
+                    )
+            elif clear_first and after_val == "":
                 return ActionResult(
                     ok=True,
                     action="type_text",
                     delivery_mode="foreground",
                     effect="confirmed",
                     verified=True,
-                    message="Typed text in foreground and verified via element read-back.",
+                    message="Cleared text in foreground and verified empty element read-back.",
                     details={"after": after_val},
-                )
-            if not press_enter and "\n" not in norm_text and after_val == before_val:
-                return ActionResult(
-                    ok=False,
-                    action="type_text",
-                    delivery_mode="foreground",
-                    code="input_failed",
-                    effect="suspected_noop",
-                    message=(
-                        "Foreground typing completed, but element read-back remained unchanged (widget may ignore synthetic keystrokes)."
-                    ),
-                    escalation=EscalationHint(
-                        recommended="native_io",
-                        reason="Stop retrying GUI keystrokes on this widget; edit the backing file or use CLI/API instead.",
-                    ),
-                    details={"before": before_val, "after": after_val},
                 )
 
         return ActionResult(
@@ -2272,7 +2294,9 @@ class WindowsBackend(DesktopBackend):
             target_win = rec.window
         else:
             if coordinate is not None:
-                mx, my, img_win = self._resolve_coordinate(store, coordinate, coordinate_space, snapshot_id)
+                mx, my, img_win = self._resolve_coordinate(
+                    store, coordinate, coordinate_space, snapshot_id, window_id=window_id
+                )
                 mapped_coord = (mx, my)
             else:
                 img_win = None
@@ -2629,7 +2653,9 @@ class WindowsBackend(DesktopBackend):
             x1, y1 = self._element_center(el_a)
             src_win = rec_a.window
         elif from_coordinate is not None:
-            x1, y1, img_win_a = self._resolve_coordinate(store, from_coordinate, coordinate_space, snapshot_id)
+            x1, y1, img_win_a = self._resolve_coordinate(
+                store, from_coordinate, coordinate_space, snapshot_id, window_id=window_id
+            )
             src_win = img_win_a
         else:
             return ActionResult(
@@ -2646,7 +2672,9 @@ class WindowsBackend(DesktopBackend):
             x2, y2 = self._element_center(el_b)
             dst_win = rec_b.window
         elif to_coordinate is not None:
-            x2, y2, img_win_b = self._resolve_coordinate(store, to_coordinate, coordinate_space, snapshot_id)
+            x2, y2, img_win_b = self._resolve_coordinate(
+                store, to_coordinate, coordinate_space, snapshot_id, window_id=window_id
+            )
             dst_win = img_win_b
         else:
             return ActionResult(
@@ -3026,7 +3054,7 @@ class WindowsBackend(DesktopBackend):
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
     ) -> ActionResult:
-        if app:
+        if app and app.strip():
             try:
                 self._safety.check_window_allowed(app, app)
             except SafetyViolation as exc:

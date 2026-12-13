@@ -123,6 +123,20 @@ class CaptureResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class BatchStep(BaseModel):
+    """Single step inside run_steps batch execution."""
+
+    tool: str = Field(
+        description=(
+            "Action tool name: launch_app, hover, click, set_value, type_text, press_key, scroll, drag, or wait_for."
+        )
+    )
+    args: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Keyword arguments dictionary for the selected tool.",
+    )
+
+
 class EscalationHint(BaseModel):
     """Structured guidance when an action should climb the verify->escalate ladder."""
 

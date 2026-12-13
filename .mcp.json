@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "desktop": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT}/server",
+        "system-operator-mcp"
+      ]
+    }
+  }
+}

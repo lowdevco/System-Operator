@@ -502,46 +502,60 @@ class VisualOverlay:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
-    def _ensure_started(self) -> bool:
+    def _ensure_started(self) -> queue.Queue[tuple[str, Any]] | None:
         if not self.enabled:
-            return False
+            return None
         with self._lock:
             if self._started and self._thread is not None and self._thread.is_alive():
-                return True
-            self._stop_event.clear()
-            while True:
-                try:
-                    self._cmd_queue.get_nowait()
-                except queue.Empty:
-                    break
+                return self._cmd_queue
+            stop_event = threading.Event()
+            cmd_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+            thread = threading.Thread(
+                target=self._run_loop,
+                args=(stop_event, cmd_queue),
+                name="system-operator-overlay",
+                daemon=True,
+            )
+            self._stop_event = stop_event
+            self._cmd_queue = cmd_queue
             self._started = True
-            self._thread = threading.Thread(target=self._run_loop, name="system-operator-overlay", daemon=True)
+            self._thread = thread
             _LIVE_OVERLAYS.add(self)
-            self._thread.start()
-            return True
+            try:
+                thread.start()
+            except Exception:
+                self._started = False
+                self._thread = None
+                _LIVE_OVERLAYS.discard(self)
+                return None
+            return cmd_queue
 
     def show_target(self, bounds: list[int] | None, hwnd: int | None = None) -> None:
         """Display pulsing Antigravity-blue rounded border glow around visible bounds [x, y, w, h]."""
         if not bounds or len(bounds) != 4:
-            if self._started:
-                self._cmd_queue.put(("target", ([0, 0, 0, 0], None)))
+            with self._lock:
+                if self._started:
+                    self._cmd_queue.put(("target", ([0, 0, 0, 0], None)))
             return
-        if not self._ensure_started():
+        cmd_queue = self._ensure_started()
+        if cmd_queue is None:
             return
-        self._cmd_queue.put(("target", ([int(v) for v in bounds], int(hwnd) if hwnd else None)))
+        cmd_queue.put(("target", ([int(v) for v in bounds], int(hwnd) if hwnd else None)))
 
     def move_cursor(self, x: int, y: int, pulse: bool = False) -> None:
         """Glide the agent cursor to (x, y) and optionally animate a click ripple."""
-        if not self._ensure_started():
+        cmd_queue = self._ensure_started()
+        if cmd_queue is None:
             return
-        self._cmd_queue.put(("cursor", (int(x), int(y), bool(pulse))))
+        cmd_queue.put(("cursor", (int(x), int(y), bool(pulse))))
 
     def hide(self) -> None:
         """Hide both glow border and agent cursor immediately."""
         with self._lock:
             if not self._started:
                 return
-        self._cmd_queue.put(("hide", None))
+            cmd_queue = self._cmd_queue
+        cmd_queue.put(("hide", None))
 
     def shutdown(self) -> None:
         """Cleanly tear down overlay windows."""
@@ -549,15 +563,23 @@ class VisualOverlay:
             if not self._started:
                 return
             thread = self._thread
-            self._cmd_queue.put(("quit", None))
-            self._stop_event.set()
+            cmd_queue = self._cmd_queue
+            stop_event = self._stop_event
             self._started = False
             self._thread = None
             _LIVE_OVERLAYS.discard(self)
-        if thread is not None and thread is not threading.current_thread():
+        cmd_queue.put(("quit", None))
+        stop_event.set()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=2.0)
 
-    def _run_loop(self) -> None:  # pragma: no cover - GUI render loop
+    def _run_loop(
+        self,
+        stop_event: threading.Event | None = None,
+        cmd_queue: queue.Queue[tuple[str, Any]] | None = None,
+    ) -> None:  # pragma: no cover - GUI render loop
+        stop_ev = stop_event or self._stop_event
+        cmd_q = cmd_queue or self._cmd_queue
         cls_name: str | None = None
         hinst: wt.HINSTANCE | None = None
         border_win: _LayeredBitmapWindow | None = None
@@ -633,13 +655,21 @@ class VisualOverlay:
                     border_win.hide()
                     border_bounds = None
 
-            while not self._stop_event.is_set():
+            def _resolve_live_bounds(hwnd: int) -> list[int] | None:
+                if self._bounds_resolver is None:
+                    return None
+                try:
+                    return self._bounds_resolver(hwnd)
+                except Exception:
+                    return None
+
+            while not stop_ev.is_set():
                 pending_target: tuple[list[int], int | None] | None = None
                 pending_cursor: tuple[int, int, bool] | None = None
 
                 while True:
                     try:
-                        cmd, payload = self._cmd_queue.get_nowait()
+                        cmd, payload = cmd_q.get_nowait()
                     except queue.Empty:
                         break
 
@@ -651,11 +681,13 @@ class VisualOverlay:
                         pending_cursor = None
                         _reset_visual_state()
                     elif cmd == "target":
-                        active_until = time.monotonic() + self._idle_timeout
                         if isinstance(payload, tuple) and len(payload) == 2:
                             pending_target = (payload[0], payload[1])
                         else:
                             pending_target = (payload, None)
+                        tb, th = pending_target
+                        if (tb and len(tb) == 4 and tb[2] > 20 and tb[3] > 20) or th:
+                            active_until = time.monotonic() + self._idle_timeout
                     elif cmd == "cursor":
                         active_until = time.monotonic() + self._idle_timeout
                         pending_cursor = payload
@@ -665,7 +697,7 @@ class VisualOverlay:
                     tracked_hwnd = tgt_hwnd
                     last_bounds_check_at = time.monotonic()
                     if self._bounds_resolver is not None and tracked_hwnd:
-                        live = self._bounds_resolver(tracked_hwnd)
+                        live = _resolve_live_bounds(tracked_hwnd)
                         if live is None:
                             tgt_bounds = [0, 0, 0, 0]
                         else:
@@ -758,11 +790,11 @@ class VisualOverlay:
                 if now < active_until:
                     if tracked_hwnd and self._bounds_resolver is not None and (now - last_bounds_check_at) >= 0.12:
                         last_bounds_check_at = now
-                        live = self._bounds_resolver(tracked_hwnd)
+                        live = _resolve_live_bounds(tracked_hwnd)
                         if live is None:
                             active_until = 0.0
                             _reset_visual_state()
-                            self._stop_event.wait(0.03)
+                            stop_ev.wait(0.03)
                             continue
                         if live != border_bounds:
                             _apply_border_bounds(live)
@@ -840,7 +872,7 @@ class VisualOverlay:
                     ):
                         _reset_visual_state()
 
-                self._stop_event.wait(0.015 if glide_state is not None else 0.03)
+                stop_ev.wait(0.015 if glide_state is not None else 0.03)
         except Exception as exc:
             print(f"[system-operator-overlay] error: {exc}", file=sys.stderr)
         finally:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 
 
@@ -208,13 +209,17 @@ class SafetyGuard:
     total_actions: int = 0
     mutations_since_capture: int = 0
     consecutive_noops_by_target: dict[str, int] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def check_window_allowed(self, app: str, title: str) -> None:
         """Refuse interacting with password managers, UAC, and OS security prompts."""
         if self.config.allow_sensitive_apps:
             return
         app_lower = (app or "").strip().lower()
-        if app_lower in SENSITIVE_PROCESSES:
+        app_base = os.path.basename(app_lower.replace("\\", "/"))
+        if app_base in SENSITIVE_PROCESSES or (
+            app_base and not app_base.endswith(".exe") and f"{app_base}.exe" in SENSITIVE_PROCESSES
+        ):
             raise SafetyViolation(
                 "blocked_sensitive_app",
                 f"Blocked access to sensitive application '{app}'. Ask the user to handle it directly.",
@@ -244,37 +249,40 @@ class SafetyGuard:
 
     def record_capture(self) -> None:
         """Reset the unobserved-mutation counter after a fresh observation."""
-        self.mutations_since_capture = 0
+        with self._lock:
+            self.mutations_since_capture = 0
 
     def before_mutation(self, target_key: str | None = None) -> None:
         """Enforce action budgets and repeated-noop loop prevention before mutating GUI."""
-        if self.config.max_total_actions > 0 and self.total_actions >= self.config.max_total_actions:
-            raise SafetyViolation(
-                "budget_exceeded",
-                f"Action budget of {self.config.max_total_actions} actions reached for this session.",
-            )
-        if self.mutations_since_capture >= self.config.max_mutations_without_capture:
-            raise SafetyViolation(
-                "observation_required",
-                f"Reached {self.mutations_since_capture} mutations without a fresh capture(). Observe current UI state before continuing.",
-            )
-        if target_key:
-            noops = self.consecutive_noops_by_target.get(target_key, 0)
-            if noops >= self.config.max_consecutive_noops:
+        with self._lock:
+            if self.config.max_total_actions > 0 and self.total_actions >= self.config.max_total_actions:
                 raise SafetyViolation(
-                    "loop_detected",
-                    f"Target '{target_key}' produced {noops} consecutive suspected_noop outcomes. Stop retrying the same rung and escalate or use native I/O.",
+                    "budget_exceeded",
+                    f"Action budget of {self.config.max_total_actions} actions reached for this session.",
                 )
-        self.total_actions += 1
-        self.mutations_since_capture += 1
+            if self.mutations_since_capture >= self.config.max_mutations_without_capture:
+                raise SafetyViolation(
+                    "observation_required",
+                    f"Reached {self.mutations_since_capture} mutations without a fresh capture(). Observe current UI state before continuing.",
+                )
+            if target_key:
+                noops = self.consecutive_noops_by_target.get(target_key, 0)
+                if noops >= self.config.max_consecutive_noops:
+                    raise SafetyViolation(
+                        "loop_detected",
+                        f"Target '{target_key}' produced {noops} consecutive suspected_noop outcomes. Stop retrying the same rung and escalate or use native I/O.",
+                    )
+            self.total_actions += 1
+            self.mutations_since_capture += 1
 
     def record_effect(self, target_key: str | None, effect: str | None) -> None:
         """Track consecutive suspected_noop outcomes per target to prevent blind loops."""
         if not target_key:
             return
-        if effect == "suspected_noop":
-            self.consecutive_noops_by_target[target_key] = (
-                self.consecutive_noops_by_target.get(target_key, 0) + 1
-            )
-        elif effect == "confirmed":
-            self.consecutive_noops_by_target.pop(target_key, None)
+        with self._lock:
+            if effect == "suspected_noop":
+                self.consecutive_noops_by_target[target_key] = (
+                    self.consecutive_noops_by_target.get(target_key, 0) + 1
+                )
+            elif effect == "confirmed":
+                self.consecutive_noops_by_target.pop(target_key, None)

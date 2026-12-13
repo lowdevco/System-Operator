@@ -181,25 +181,35 @@ if _SHELL32 is not None:
 
 VK_MAP: dict[str, int] = {
     "ctrl": win32con.VK_CONTROL,
+    "control": win32con.VK_CONTROL,
     "alt": win32con.VK_MENU,
     "shift": win32con.VK_SHIFT,
     "win": win32con.VK_LWIN,
     "enter": win32con.VK_RETURN,
+    "return": win32con.VK_RETURN,
     "tab": win32con.VK_TAB,
     "escape": win32con.VK_ESCAPE,
+    "esc": win32con.VK_ESCAPE,
     "backspace": win32con.VK_BACK,
     "delete": win32con.VK_DELETE,
+    "del": win32con.VK_DELETE,
     "insert": win32con.VK_INSERT,
+    "ins": win32con.VK_INSERT,
     "home": win32con.VK_HOME,
     "end": win32con.VK_END,
     "pageup": win32con.VK_PRIOR,
+    "pgup": win32con.VK_PRIOR,
     "pagedown": win32con.VK_NEXT,
+    "pgdn": win32con.VK_NEXT,
     "up": win32con.VK_UP,
     "down": win32con.VK_DOWN,
     "left": win32con.VK_LEFT,
     "right": win32con.VK_RIGHT,
     "space": win32con.VK_SPACE,
     "capslock": win32con.VK_CAPITAL,
+    "numlock": win32con.VK_NUMLOCK,
+    "scrolllock": win32con.VK_SCROLL,
+    "pause": win32con.VK_PAUSE,
     "printscreen": win32con.VK_SNAPSHOT,
     "apps": win32con.VK_APPS,
 }
@@ -460,39 +470,39 @@ def enumerate_windows(
     elev_cache: dict[int, bool | None] = {}
 
     def _callback(hwnd: int, _: int) -> bool:
-        if not win32gui.IsWindowVisible(hwnd):
-            return True
-        if is_window_cloaked(hwnd):
-            return True
-        minimized = bool(win32gui.IsIconic(hwnd))
-        if minimized and not include_minimized:
-            return True
-        title = win32gui.GetWindowText(hwnd) or ""
-        if not title.strip():
-            return True
         try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if is_window_cloaked(hwnd):
+                return True
+            minimized = bool(win32gui.IsIconic(hwnd))
+            if minimized and not include_minimized:
+                return True
+            title = win32gui.GetWindowText(hwnd) or ""
+            if not title.strip():
+                return True
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            width, height = right - left, bottom - top
+            if not minimized and (width <= 1 or height <= 1):
+                return True
+
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid not in proc_cache:
+                proc_cache[pid] = _resolve_process_name(pid)
+            app_name = proc_cache[pid]
+
+            if filter_lower and (filter_lower not in app_name.lower() and filter_lower not in title.lower()):
+                return True
+
+            if check_elevation and pid not in elev_cache:
+                elev_cache[pid] = is_pid_elevated(pid)
+
+            try:
+                cls = win32gui.GetClassName(hwnd)
+            except Exception:
+                cls = ""
         except Exception:
             return True
-        width, height = right - left, bottom - top
-        if not minimized and (width <= 1 or height <= 1):
-            return True
-
-        _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        if pid not in proc_cache:
-            proc_cache[pid] = _resolve_process_name(pid)
-        app_name = proc_cache[pid]
-
-        if filter_lower and (filter_lower not in app_name.lower() and filter_lower not in title.lower()):
-            return True
-
-        if check_elevation and pid not in elev_cache:
-            elev_cache[pid] = is_pid_elevated(pid)
-
-        try:
-            cls = win32gui.GetClassName(hwnd)
-        except Exception:
-            cls = ""
 
         results.append(
             WindowInfo(
@@ -883,6 +893,8 @@ def send_mouse_click(x: int, y: int, button: str = "left", clicks: int = 1) -> b
 
 def send_mouse_scroll(x: int, y: int, direction: str, amount: int) -> bool:
     """Send physical scroll wheel ticks at (x, y) via SendInput."""
+    if direction not in ("up", "down", "left", "right"):
+        return False
     nx, ny = _normalize_abs_coords(x, y)
     delta_unit = 120 * max(1, amount)
     if direction in ("up", "down"):
