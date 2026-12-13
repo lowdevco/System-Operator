@@ -1,0 +1,18 @@
+{
+  "name": "system-operator",
+  "displayName": "System Operator",
+  "version": "0.1.0",
+  "description": "Hybrid local automation for Antigravity: routes CLI and browser tasks first, then drives native desktop GUIs via background-first accessibility trees and verified escalation.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my local system automation readiness and list open windows",
+    "Inspect the controls inside an open native desktop application",
+    "Automate a multi-step GUI workflow in a native desktop app safely"
+  ],
+  "author": {
+    "name": "lowdevco",
+    "url": "https://github.com/lowdevco"
+  },
+  "homepage": "https://github.com/lowdevco/system-operator",
+  "repository": "https://github.com/lowdevco/system-operator"
+}

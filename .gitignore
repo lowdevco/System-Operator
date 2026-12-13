@@ -1,0 +1,22 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+server/.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Local test suite
+server/tests/
+
+# Local test artifacts & screenshots
+*.png
+*.jpg
+!assets/*.png
+!assets/*.jpg
+.DS_Store
+Thumbs.db

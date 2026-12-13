@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <!-- Glossy obsidian squircle body -->
+    <linearGradient id="cardBg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222732"/>
+      <stop offset="50%" stop-color="#141821"/>
+      <stop offset="100%" stop-color="#0B0E14"/>
+    </linearGradient>
+
+    <!-- Top gloss sheen across dark card -->
+    <radialGradient id="topSheen" cx="35%" cy="18%" r="75%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="60%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Metallic outer bezel rim -->
+    <linearGradient id="rimStroke" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A93A4"/>
+      <stop offset="45%" stop-color="#3E4553"/>
+      <stop offset="100%" stop-color="#5B6475"/>
+    </linearGradient>
+
+    <!-- UI capsule bars -->
+    <linearGradient id="pillFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5A6C85"/>
+      <stop offset="100%" stop-color="#45556B"/>
+    </linearGradient>
+
+    <!-- Neon cyan-to-electric-blue cursor fill -->
+    <linearGradient id="cursorFill" x1="136" y1="130" x2="184" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22F3FF"/>
+      <stop offset="48%" stop-color="#00AEFF"/>
+      <stop offset="100%" stop-color="#0052FF"/>
+    </linearGradient>
+
+    <!-- Cursor inner glossy edge -->
+    <linearGradient id="cursorEdge" x1="136" y1="130" x2="184" y2="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8AF8FF"/>
+      <stop offset="100%" stop-color="#1E88FF"/>
+    </linearGradient>
+
+    <!-- Soft neon glow around pointer -->
+    <filter id="cursorGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#00C8FF" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Rounded app squircle with ~10% transparent outer margin -->
+  <rect x="28" y="28" width="200" height="200" rx="52" fill="url(#cardBg)" stroke="url(#rimStroke)" stroke-width="3.5"/>
+  <rect x="29.75" y="29.75" width="196.5" height="196.5" rx="50.25" fill="url(#topSheen)" stroke="#090C11" stroke-opacity="0.7" stroke-width="1"/>
+
+  <!-- Two UI list/command bars -->
+  <rect x="70" y="88" width="114" height="21" rx="10.5" fill="url(#pillFill)"/>
+  <rect x="70" y="124" width="88" height="21" rx="10.5" fill="url(#pillFill)"/>
+
+  <!-- Subtle dark contact shadow under cursor -->
+  <path d="M138 134 L148 183 L160 172 L174 194 L185 187 L171 165 L186 158 Z"
+        fill="#04070E" fill-opacity="0.6" stroke="#04070E" stroke-opacity="0.6"
+        stroke-width="3" stroke-linejoin="round"/>
+
+  <!-- Glossy neon cyan-blue cursor arrow -->
+  <g filter="url(#cursorGlow)">
+    <path d="M136 130 L146 179 L158 168 L172 190 L183 183 L169 161 L184 154 Z"
+          fill="url(#cursorFill)" stroke="url(#cursorEdge)"
+          stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+</svg>
