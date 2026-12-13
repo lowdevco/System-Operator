@@ -1171,7 +1171,7 @@ def create_server(
     runtime = DesktopRuntime(backend=backend, safety=safety, store=store)
     mcp = MCPServer(
         name="system-operator",
-        version="0.1.0",
+        version="1.0.0",
         instructions=SERVER_INSTRUCTIONS,
     )
 

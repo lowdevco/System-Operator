@@ -1,6 +1,6 @@
 [project]
 name = "system-operator-mcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local stdio MCP server for System Operator: safe, background-first desktop GUI automation with snapshot-bound handles and structured verification verdicts."
 readme = "README.md"
 authors = [{ name = "lowdevco" }]
@@ -21,6 +21,11 @@ dev = [
 
 [project.scripts]
 system-operator-mcp = "system_operator_mcp.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/lowdevco/system-operator"
+Repository = "https://github.com/lowdevco/system-operator"
+Issues = "https://github.com/lowdevco/system-operator/issues"
 
 [build-system]
 requires = ["hatchling"]
