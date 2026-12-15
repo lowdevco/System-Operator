@@ -21,6 +21,16 @@ System Operator pairs hybrid task routing with a local Windows UI Automation MCP
 - **OS:** Windows 10 / 11
 - **Runtime:** [`uv`](https://docs.astral.sh/uv/) (manages Python 3.11+ and dependencies automatically)
 
+```powershell
+# Install uv via WinGet
+winget install --id=astral-sh.uv -e
+
+# Or via PowerShell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+> Restart your terminal or AI client after installing `uv` so it is available on `PATH`.
+
 ## Install
 
 <details open>
@@ -75,10 +85,24 @@ Add this to your client's MCP config (`claude_desktop_config.json`, `.mcp.json`,
 
 | Category | MCP Tools |
 | :--- | :--- |
-| **Inspect & Wait** | `health_check`, `list_apps`, `list_windows`, `capture` (`ax` \| `som` \| `vision`, `region`, `popups`), `wait_for` (`text`, `text_gone`, `visual_change`), `focus_window`, `launch_app` |
-| **Interact** | `hover`, `click`, `set_value`, `type_text`, `press_key`, `scroll` (`until_text`), `drag`, `run_steps` |
+| **Inspect & Wait** | `health_check`, `list_apps`, `list_windows`, `capture` (`ax` \| `som` \| `vision`, `query` with section expansion, `region`, `ocr`, `popups`), `wait_for` (`text`, `text_gone`, `visual_change`, `tree_change`, `abort_on`), `focus_window`, `launch_app` |
+| **Interact** | `act` (`click`, `type_text`, `press_key`, `set_value`, `scroll` with `until_text`, `drag`, `hover`, `file_dialog`; returns a diff of what changed), `run_steps` (validated batches, or long `plan_file` runs with a resumable ledger) |
 
-Optional environment variables: `SYSTEM_OPERATOR_OVERLAY=0` (disable glow & cursor), `SYSTEM_OPERATOR_TEXT_ONLY=1` (omit images for text-only models behind routers like OmniRoute), or `SYSTEM_OPERATOR_ALLOW_SENSITIVE=1` (opt into sensitive-window prompts).
+**Human control:** while the agent acts, a control bar (Pause / Resume / Stop) appears at the top of the screen, and pressing **Esc** stops the agent. Both are excluded from screenshots, and only the person at the desk can resume. Refused actions return `paused_by_user` / `stopped_by_user`.
+
+**Speed log:** every call's duration and the gap before it (model time) is written locally, without any screen text, to `%LOCALAPPDATA%\system-operator\timings.jsonl`. Summarize it with `python scripts/timings.py`.
+
+Optional environment variables:
+
+| Variable | Effect |
+| :--- | :--- |
+| `SYSTEM_OPERATOR_OVERLAY=0` | Disable glow, pointer, control bar and Esc stop |
+| `SYSTEM_OPERATOR_CONTROL_BAR=0` / `SYSTEM_OPERATOR_ESC_STOP=0` | Disable only the control bar / only the Esc stop |
+| `SYSTEM_OPERATOR_PARK_CURSOR=0` | Leave the real pointer where foreground clicks landed (default: put it back) |
+| `SYSTEM_OPERATOR_PASTE_MIN_CHARS=120` | Text at least this long is pasted via the clipboard (restored afterwards) instead of typed |
+| `SYSTEM_OPERATOR_TIMINGS=0` / `SYSTEM_OPERATOR_TIMINGS_FILE=path` | Disable or relocate the local timing log |
+| `SYSTEM_OPERATOR_TEXT_ONLY=1` | Omit images for text-only models behind routers like OmniRoute |
+| `SYSTEM_OPERATOR_ALLOW_SENSITIVE=1` | Opt into sensitive-window prompts |
 
 ## Diagnostics & Tests
 

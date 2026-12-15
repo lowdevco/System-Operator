@@ -4,6 +4,7 @@
       "command": "uv",
       "args": [
         "run",
+        "--frozen",
         "--directory",
         "${CLAUDE_PLUGIN_ROOT}/server",
         "system-operator-mcp"

@@ -95,7 +95,7 @@ def main() -> int:
 
     try:
         proc = subprocess.run(
-            [uv_bin, "run", "--directory", str(server_dir), "system-operator-mcp", "doctor"],
+            [uv_bin, "run", "--frozen", "--directory", str(server_dir), "system-operator-mcp", "doctor"],
             check=False,
             timeout=60,
         )

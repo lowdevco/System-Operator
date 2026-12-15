@@ -27,7 +27,7 @@ function Sync-ServerEnv {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $uvCmd.Source sync --directory $ServerDir
+        & $uvCmd.Source sync --frozen --directory $ServerDir
     } finally {
         $ErrorActionPreference = $prevPref
     }
@@ -39,11 +39,11 @@ function Sync-ServerEnv {
 function Copy-ServerPayload {
     param([string]$ServerDst, [ref]$LockChanged)
     New-Item -ItemType Directory -Force -Path $ServerDst | Out-Null
-    foreach ($sFile in @("pyproject.toml", "uv.lock", "README.md")) {
+    foreach ($sFile in @("pyproject.toml", "uv.lock", ".python-version", "README.md")) {
         $src = Join-Path $RepoRoot "server\$sFile"
         $dst = Join-Path $ServerDst $sFile
         if (Test-Path $src) {
-            if ($sFile -in @("pyproject.toml", "uv.lock")) {
+            if ($sFile -in @("pyproject.toml", "uv.lock", ".python-version")) {
                 if (-not (Test-Path $dst) -or ((Get-FileHash $src).Hash -ne (Get-FileHash $dst).Hash)) {
                     $LockChanged.Value = $true
                 }
@@ -83,7 +83,7 @@ Option B - Local clone (JSON):
   "mcpServers": {
     "desktop": {
       "command": "uv",
-      "args": ["run", "--directory", "$localServer", "system-operator-mcp"]
+      "args": ["run", "--frozen", "--directory", "$localServer", "system-operator-mcp"]
     }
   }
 }
@@ -91,7 +91,7 @@ Option B - Local clone (JSON):
 Option C - Codex CLI (~/.codex/config.toml):
 [mcp_servers.desktop]
 command = "uv"
-args = ["run", "--directory", "$localServer", "system-operator-mcp"]
+args = ["run", "--frozen", "--directory", "$localServer", "system-operator-mcp"]
 startup_timeout_sec = 30
 "@
     exit 0
@@ -116,7 +116,7 @@ if ($Agent -in @("codex", "cursor")) {
 Next: Add this to %USERPROFILE%\.codex\config.toml:
 [mcp_servers.desktop]
 command = "uv"
-args = ["run", "--directory", "$localServer", "system-operator-mcp"]
+args = ["run", "--frozen", "--directory", "$localServer", "system-operator-mcp"]
 startup_timeout_sec = 30
 "@
     } else {

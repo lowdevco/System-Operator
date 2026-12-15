@@ -1,4 +1,9 @@
-"""Non-blocking Antigravity-blue pulsing inner-edge glow and live cursor overlay for Windows."""
+"""Non-blocking overlay for Windows: pulsing window glow, agent pointer, and a human control bar.
+
+The control bar (Pause / Resume / Stop) and the Esc key give the person at the desk a way to halt
+agent input at any time. Both only change local state; nothing is sent to the model unless an
+action is refused because the human paused or stopped control.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -50,9 +55,32 @@ WM_QUIT = 0x0012
 EDGE_THICKNESS = 18
 CURSOR_CANVAS_SIZE = 104
 CURSOR_TIP = 52  # tip centered so expanding ripple rings never clip
+CURSOR_SUPERSAMPLE = 4
+RIPPLE_FRAMES = 12
+RIPPLE_SEC = 0.38
+FADE_SEC = 0.25
+
+WS_EX_TRANSPARENT_FLAG = WS_EX_TRANSPARENT
+GWL_EXSTYLE = -20
+WM_MOUSEACTIVATE = 0x0021
+WM_SETCURSOR = 0x0020
+WM_LBUTTONUP = 0x0202
+MA_NOACTIVATE = 3
+IDC_HAND = 32649
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+LLKHF_INJECTED = 0x10
+VK_ESCAPE = 0x1B
+MONITOR_DEFAULTTONEAREST = 2
+
+BLUE = (56, 189, 248)
+AMBER = (251, 191, 36)
+RED = (248, 113, 113)
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 _HGDI_ERROR_VAL = ctypes.c_void_p(-1).value
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = wt.HANDLE(-3)
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = wt.HANDLE(-4)
@@ -106,6 +134,24 @@ class WNDCLASSEXW(ctypes.Structure):
         ("lpszClassName", wt.LPCWSTR),
         ("hIconSm", wt.HICON),
     ]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wt.DWORD),
+        ("scanCode", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("time", wt.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wt.DWORD)]
 
 
 class MSG(ctypes.Structure):
@@ -184,6 +230,34 @@ user32.UpdateLayeredWindow.argtypes = (
 user32.UpdateLayeredWindow.restype = wt.BOOL
 user32.SetWindowDisplayAffinity.argtypes = (wt.HWND, wt.DWORD)
 user32.SetWindowDisplayAffinity.restype = wt.BOOL
+user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD)
+user32.SetWindowsHookExW.restype = wt.HANDLE
+user32.CallNextHookEx.argtypes = (wt.HANDLE, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = (wt.HANDLE,)
+user32.UnhookWindowsHookEx.restype = wt.BOOL
+user32.GetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int)
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_ssize_t)
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.MonitorFromPoint.argtypes = (POINT, wt.DWORD)
+user32.MonitorFromPoint.restype = wt.HANDLE
+user32.GetMonitorInfoW.argtypes = (wt.HANDLE, ctypes.POINTER(MONITORINFO))
+user32.GetMonitorInfoW.restype = wt.BOOL
+user32.GetCursorPos.argtypes = (ctypes.POINTER(POINT),)
+user32.GetCursorPos.restype = wt.BOOL
+user32.LoadCursorW.argtypes = (wt.HINSTANCE, ctypes.c_void_p)
+user32.LoadCursorW.restype = wt.HANDLE
+user32.SetCursor.argtypes = (wt.HANDLE,)
+user32.SetCursor.restype = wt.HANDLE
+user32.GetWindowTextW.argtypes = (wt.HWND, wt.LPWSTR, ctypes.c_int)
+user32.GetWindowTextW.restype = ctypes.c_int
+try:
+    _shcore = ctypes.WinDLL("shcore")
+    _shcore.GetDpiForMonitor.argtypes = (wt.HANDLE, ctypes.c_int, ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT))
+    _shcore.GetDpiForMonitor.restype = ctypes.c_long
+except OSError:  # pragma: no cover - pre-8.1 Windows
+    _shcore = None
 
 gdi32.CreateCompatibleDC.argtypes = (wt.HDC,)
 gdi32.CreateCompatibleDC.restype = wt.HDC
@@ -210,8 +284,25 @@ def _overlay_wnd_proc(hwnd: wt.HWND, msg: wt.UINT, wparam: wt.WPARAM, lparam: wt
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
+# Per-HWND message handlers for interactive overlay windows (the control bar).
+_WINDOW_HANDLERS: dict[int, Callable[[int, int, int], int | None]] = {}
+
+
+def _bar_wnd_proc(hwnd: wt.HWND, msg: wt.UINT, wparam: wt.WPARAM, lparam: wt.LPARAM) -> int:
+    handler = _WINDOW_HANDLERS.get(int(hwnd or 0))
+    if handler is not None:
+        try:
+            res = handler(int(msg), int(wparam or 0), int(lparam or 0))
+        except Exception:
+            res = None
+        if res is not None:
+            return res
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
 # Keep a permanent module-level reference so live HWNDs never invoke a GC'd WNDPROC thunk
 _OVERLAY_WNDPROC = WNDPROC(_overlay_wnd_proc)
+_BAR_WNDPROC = WNDPROC(_bar_wnd_proc)
 _LIVE_OVERLAYS: weakref.WeakSet[VisualOverlay] = weakref.WeakSet()
 
 
@@ -275,61 +366,188 @@ def _render_glow_border_image(width: int, height: int) -> Image.Image:
     return img
 
 
+def _ease_in_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
+
+
+def _ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1 - (1 - t) ** 3
+
+
 def _render_cursor_image(ripple_progress: float | None = None) -> Image.Image:
-    """Render glowing Antigravity-blue pointer arrow + crisp expanding click ripple."""
-    s = CURSOR_CANVAS_SIZE
-    cx = CURSOR_TIP
-    cy = CURSOR_TIP
+    """Render the agent pointer (anti-aliased arrow, white rim, soft shadow) plus an optional click ripple."""
+    ss = CURSOR_SUPERSAMPLE
+    s = CURSOR_CANVAS_SIZE * ss
+    cx = cy = CURSOR_TIP * ss
     canvas = Image.new("RGBA", (s, s), (0, 0, 0, 0))
 
     if ripple_progress is not None and 0.0 <= ripple_progress <= 1.0:
-        ring_img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-        rdraw = ImageDraw.Draw(ring_img)
-        radius = int(7 + 30 * ripple_progress)
-        alpha = int(245 * (1.0 - ripple_progress))
-        rdraw.ellipse(
-            [cx - radius, cy - radius, cx + radius, cy + radius],
-            outline=(56, 189, 248, alpha),
-            width=4,
-        )
-        inner_r = max(3, radius - 7)
-        rdraw.ellipse(
-            [cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r],
-            outline=(191, 219, 254, int(alpha * 0.7)),
-            width=2,
-        )
-        canvas = Image.alpha_composite(canvas, ring_img)
+        e = _ease_out_cubic(ripple_progress)
+        ring = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        rdraw = ImageDraw.Draw(ring, "RGBA")
+        radius = int((6 + 32 * e) * ss)
+        alpha = int(235 * (1.0 - ripple_progress) ** 1.4)
+        rdraw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], fill=(*BLUE, alpha // 5))
+        rdraw.ellipse([cx - radius, cy - radius, cx + radius, cy + radius], outline=(*BLUE, alpha), width=3 * ss)
+        canvas = Image.alpha_composite(canvas, ring)
 
-    fg = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    fdraw = ImageDraw.Draw(fg)
-    halo_pts = [
-        (cx - 2, cy - 2),
-        (cx - 2, cy + 31),
-        (cx + 7, cy + 23),
-        (cx + 15, cy + 34),
-        (cx + 21, cy + 31),
-        (cx + 14, cy + 20),
-        (cx + 25, cy + 20),
-    ]
-    arrow_pts = [
-        (cx, cy),
-        (cx, cy + 27),
-        (cx + 7, cy + 20),
-        (cx + 14, cy + 31),
-        (cx + 19, cy + 29),
-        (cx + 12, cy + 18),
-        (cx + 22, cy + 18),
-    ]
-    fdraw.polygon(halo_pts, fill=(37, 99, 235, 165))
-    fdraw.polygon(arrow_pts, fill=(56, 189, 248, 255), outline=(255, 255, 255, 255))
-    return Image.alpha_composite(canvas, fg)
+    # Classic pointer silhouette (tip at origin), scaled up for supersampling.
+    arrow = [(0, 0), (0, 25), (6, 19.5), (10, 28.6), (14, 27), (10.2, 18.2), (17.8, 18.2)]
+    g = 1.12 * ss
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).polygon([(cx + x * g, cy + y * g) for x, y in arrow], fill=255)
+    rim = mask.filter(ImageFilter.MaxFilter(2 * int(1.6 * ss) + 1))  # white outline grows outward
+
+    shadow_mask = rim.transform(rim.size, Image.Transform.AFFINE, (1, 0, -1.5 * ss, 0, 1, -2.5 * ss))
+    shadow = Image.new("RGBA", (s, s), (2, 6, 23, 0))
+    shadow.putalpha(shadow_mask.point(lambda v: v * 115 // 255).filter(ImageFilter.GaussianBlur(2.4 * ss)))
+    canvas = Image.alpha_composite(canvas, shadow)
+
+    white = Image.new("RGBA", (s, s), (255, 255, 255, 0))
+    white.putalpha(rim)
+    canvas = Image.alpha_composite(canvas, white)
+
+    # Fill: vertical gradient from sky blue at the tip to deep blue at the tail.
+    grad = Image.linear_gradient("L").resize((s, s))
+    shifted = grad.transform((s, s), Image.Transform.AFFINE, (1, 0, 0, 0, 255 / (30 * g), -cy * 255 / (30 * g)))
+    fill = Image.composite(Image.new("RGBA", (s, s), (29, 78, 216, 255)), Image.new("RGBA", (s, s), (*BLUE, 255)), shifted)
+    fill.putalpha(mask)
+    canvas = Image.alpha_composite(canvas, fill)
+
+    return canvas.resize((CURSOR_CANVAS_SIZE, CURSOR_CANVAS_SIZE), Image.Resampling.LANCZOS)
+
+
+_FONT_CACHE: dict[tuple[str, int], Any] = {}
+
+
+def _font(size: int, bold: bool = False) -> Any:
+    key = ("b" if bold else "r", size)
+    if key not in _FONT_CACHE:
+        names = ("seguisb.ttf", "segoeui.ttf") if bold else ("segoeui.ttf",)
+        font = None
+        for name in names:
+            try:
+                font = ImageFont.truetype(name, size)
+                break
+            except OSError:
+                continue
+        if font is None:
+            try:
+                font = ImageFont.load_default(size)
+            except TypeError:  # Pillow < 10.1
+                font = ImageFont.load_default()
+        _FONT_CACHE[key] = font
+    return _FONT_CACHE[key]
+
+
+BAR_BUTTONS = {
+    "running": ("pause", "stop"),
+    "paused": ("resume", "stop"),
+    "stopped": ("resume",),
+}
+
+
+def _render_bar(
+    state: str,
+    label: str,
+    hover: str | None = None,
+    pulse: float = 0.0,
+    scale: float = 1.0,
+) -> tuple[Image.Image, dict[str, tuple[int, int, int, int]]]:
+    """Render the control bar pill; return (image, {button: (x0, y0, x1, y1)}) in output pixels."""
+    ss = 2
+    k = max(0.75, scale) * ss
+    h = int(40 * k)
+    pad = int(14 * k)
+    btn = int(28 * k)
+    gap = int(6 * k)
+    title_font = _font(int(13 * k), bold=True)
+    hint_font = _font(int(11 * k))
+    color = {"running": BLUE, "paused": AMBER, "stopped": RED}.get(state, BLUE)
+    title = {"running": f"Operating {label}" if label else "Operating", "paused": "Paused", "stopped": "Stopped"}[state]
+    hint = {"running": "Esc to stop", "paused": "Agent is waiting", "stopped": "Agent input blocked"}[state]
+    buttons = BAR_BUTTONS[state]
+
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    title_w = int(probe.textlength(title, font=title_font))
+    hint_w = int(probe.textlength(hint, font=hint_font))
+    dot_d = int(9 * k)
+    text_x = pad + dot_d + int(10 * k)
+    text_w = title_w + int(8 * k) + hint_w
+    w = text_x + text_w + int(14 * k) + len(buttons) * (btn + gap) + pad - gap
+    margin = int(10 * k)  # room for the drop shadow
+    W, H = w + 2 * margin, h + 2 * margin
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        [margin, margin + int(3 * k), margin + w, margin + h + int(3 * k)], radius=h // 2, fill=(0, 0, 0, 110)
+    )
+    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(6 * k / 2)))
+
+    # ImageDraw replaces RGBA pixels instead of blending, so each translucent layer is composited.
+    def _layer(paint: Callable[[ImageDraw.ImageDraw], None]) -> None:
+        nonlocal img
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        paint(ImageDraw.Draw(layer))
+        img = Image.alpha_composite(img, layer)
+
+    _layer(lambda ld: ld.rounded_rectangle([margin, margin, margin + w, margin + h], radius=h // 2, fill=(17, 19, 26, 238)))
+    _layer(
+        lambda ld: ld.rounded_rectangle(
+            [margin, margin, margin + w, margin + h], radius=h // 2, outline=(255, 255, 255, 34), width=max(1, int(k))
+        )
+    )
+
+    # Status dot with a soft pulsing halo.
+    dcx, dcy = margin + pad + dot_d // 2, margin + h // 2
+    halo = int(dot_d * (0.9 + 0.5 * pulse))
+    _layer(lambda ld: ld.ellipse([dcx - halo, dcy - halo, dcx + halo, dcy + halo], fill=(*color, int(60 * (1 - pulse) + 20))))
+    d = ImageDraw.Draw(img)
+    d.ellipse([dcx - dot_d // 2, dcy - dot_d // 2, dcx + dot_d // 2, dcy + dot_d // 2], fill=(*color, 255))
+
+    ty = margin + h // 2
+    d.text((margin + text_x, ty), title, font=title_font, fill=(241, 245, 249, 255), anchor="lm")
+    d.text((margin + text_x + title_w + int(8 * k), ty), hint, font=hint_font, fill=(148, 163, 184, 255), anchor="lm")
+
+    rects: dict[str, tuple[int, int, int, int]] = {}
+    bx = margin + text_x + text_w + int(14 * k)
+    by = margin + (h - btn) // 2
+    for name in buttons:
+        hovered = hover == name
+        if name == "stop":
+            bg = (239, 68, 68, 200) if hovered else (255, 255, 255, 22)
+        else:
+            bg = (255, 255, 255, 52) if hovered else (255, 255, 255, 22)
+        _layer(lambda ld, x=bx, c=bg: ld.rounded_rectangle([x, by, x + btn, by + btn], radius=btn // 2, fill=c))
+        d = ImageDraw.Draw(img)
+        icx, icy, u = bx + btn / 2, by + btn / 2, btn / 28.0
+        ink = (241, 245, 249, 255)
+        if name == "pause":
+            for off in (-3.2, 3.2):
+                d.rounded_rectangle(
+                    [icx + (off - 1.6) * u, icy - 6 * u, icx + (off + 1.6) * u, icy + 6 * u], radius=int(1.2 * u), fill=ink
+                )
+        elif name == "resume":
+            d.polygon([(icx - 4 * u, icy - 6.5 * u), (icx - 4 * u, icy + 6.5 * u), (icx + 6.5 * u, icy)], fill=ink)
+        else:
+            d.rounded_rectangle([icx - 5 * u, icy - 5 * u, icx + 5 * u, icy + 5 * u], radius=int(1.8 * u), fill=ink)
+        rects[name] = tuple(int(v / ss) for v in (bx, by, bx + btn, by + btn))  # type: ignore[assignment]
+        bx += btn + gap
+
+    out = img.resize((W // ss, H // ss), Image.Resampling.LANCZOS)
+    return out, rects
 
 
 class _LayeredBitmapWindow:
     """Manages a click-through, non-activating Win32 layered window backed by a 32-bit DIB."""
 
-    def __init__(self, class_name: str, hinst: wt.HINSTANCE) -> None:
-        ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    def __init__(self, class_name: str, hinst: wt.HINSTANCE, clickable: bool = False) -> None:
+        ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if not clickable:
+            ex_style |= WS_EX_TRANSPARENT
         self.hwnd: wt.HWND | None = user32.CreateWindowExW(
             ex_style,
             class_name,
@@ -501,6 +719,41 @@ class VisualOverlay:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        # Human control latch: "running" | "paused" | "stopped". Only the person at the desk changes
+        # it (bar buttons, physical Esc); the agent can read it but never clear it.
+        self._control = "running"
+        self.bar_enabled = os.environ.get("SYSTEM_OPERATOR_CONTROL_BAR", "1").strip() != "0"
+        self.esc_enabled = os.environ.get("SYSTEM_OPERATOR_ESC_STOP", "1").strip() != "0"
+        self._bar_rect: tuple[int, int, int, int] | None = None  # screen rect, read from caller threads
+        self._bar_hwnd: int | None = None
+        self._bar_passthrough_until = 0.0
+        self._bar_flip_requested = False
+
+    def control_state(self) -> str:
+        return self._control if self.enabled else "running"
+
+    def set_control(self, state: str) -> None:
+        """Set the human control latch (bar buttons / Esc). Not exposed to the agent."""
+        if state not in ("running", "paused", "stopped"):
+            raise ValueError(state)
+        self._control = state
+        if state != "running":
+            self._ensure_started()
+
+    def _clear_bar_for_point(self, x: int, y: int) -> None:
+        """Make the bar click-through right before foreground input lands near it, then move it away."""
+        rect, hwnd = self._bar_rect, self._bar_hwnd
+        if not rect or not hwnd:
+            return
+        m = 24
+        if rect[0] - m <= x <= rect[2] + m and rect[1] - m <= y <= rect[3] + m:
+            try:
+                ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT)
+            except Exception:
+                pass
+            self._bar_passthrough_until = time.monotonic() + 0.8
+            self._bar_flip_requested = True
 
     def _ensure_started(self) -> queue.Queue[tuple[str, Any]] | None:
         if not self.enabled:
@@ -547,6 +800,7 @@ class VisualOverlay:
         cmd_queue = self._ensure_started()
         if cmd_queue is None:
             return
+        self._clear_bar_for_point(int(x), int(y))
         cmd_queue.put(("cursor", (int(x), int(y), bool(pulse))))
 
     def hide(self) -> None:
@@ -581,21 +835,23 @@ class VisualOverlay:
         stop_ev = stop_event or self._stop_event
         cmd_q = cmd_queue or self._cmd_queue
         cls_name: str | None = None
+        bar_cls_name: str | None = None
         hinst: wt.HINSTANCE | None = None
         border_win: _LayeredBitmapWindow | None = None
         cursor_win: _LayeredBitmapWindow | None = None
+        bar_win: _LayeredBitmapWindow | None = None
+        hook_handle: Any = None
+        hook_ref: Any = None
 
         def _hide_all() -> None:
-            if border_win is not None:
-                border_win.hide()
-            if cursor_win is not None:
-                cursor_win.hide()
+            for w in (border_win, cursor_win):
+                if w is not None:
+                    w.hide()
 
         def _destroy_all() -> None:
-            if border_win is not None:
-                border_win.destroy()
-            if cursor_win is not None:
-                cursor_win.destroy()
+            for w in (border_win, cursor_win, bar_win):
+                if w is not None:
+                    w.destroy()
 
         try:
             _enable_thread_dpi_awareness()
@@ -616,31 +872,102 @@ class VisualOverlay:
             border_win = _LayeredBitmapWindow(cls_name, hinst)
             cursor_win = _LayeredBitmapWindow(cls_name, hinst)
 
+            # The control bar is optional; any failure here leaves glow + pointer working.
+            bar_state: dict[str, Any] = {"key": None, "rects": {}, "pos": None, "bottom": False, "hover": None}
+            if self.bar_enabled:
+                try:
+                    bar_cls_name = f"SystemOperatorBar_{os.getpid()}_{next(_CLASS_SEQ)}"
+                    bwc = WNDCLASSEXW()
+                    bwc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+                    bwc.lpfnWndProc = _BAR_WNDPROC
+                    bwc.hInstance = hinst
+                    bwc.lpszClassName = bar_cls_name
+                    if user32.RegisterClassExW(ctypes.byref(bwc)):
+                        bar_win = _LayeredBitmapWindow(bar_cls_name, hinst, clickable=True)
+                    else:
+                        bar_cls_name = None
+                except Exception as exc:
+                    print(f"[system-operator-overlay] control bar unavailable: {exc}", file=sys.stderr)
+                    bar_win = None
+
+            def _bar_hit(x: int, y: int) -> str | None:
+                for name, (x0, y0, x1, y1) in bar_state["rects"].items():
+                    if x0 <= x <= x1 and y0 <= y <= y1:
+                        return name
+                return None
+
+            def _bar_handler(msg_id: int, wparam: int, lparam: int) -> int | None:
+                if msg_id == WM_MOUSEACTIVATE:
+                    return MA_NOACTIVATE  # never steal focus from the user's window
+                if msg_id == WM_SETCURSOR and bar_state["hover"]:
+                    user32.SetCursor(user32.LoadCursorW(None, ctypes.c_void_p(IDC_HAND)))
+                    return 1
+                if msg_id == WM_LBUTTONUP:
+                    x = ctypes.c_short(lparam & 0xFFFF).value
+                    y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+                    hit = _bar_hit(x, y)
+                    if hit == "pause":
+                        self._control = "paused"
+                    elif hit == "resume":
+                        self._control = "running"
+                    elif hit == "stop":
+                        self._control = "stopped"
+                    bar_state["key"] = None  # force redraw
+                    return 0
+                return None
+
+            if bar_win is not None and bar_win.hwnd:
+                _WINDOW_HANDLERS[int(bar_win.hwnd)] = _bar_handler
+                self._bar_hwnd = int(bar_win.hwnd)
+
+            def _esc_hook(n_code: int, wparam: int, lparam: int) -> int:
+                try:
+                    if n_code >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        # Only a physical key press counts; the agent's own injected Esc is ignored.
+                        if kb.vkCode == VK_ESCAPE and not (kb.flags & LLKHF_INJECTED) and self._control != "stopped":
+                            self._control = "stopped"
+                            bar_state["key"] = None
+                except Exception:
+                    pass
+                return user32.CallNextHookEx(None, n_code, wparam, lparam)
+
             base_cursor_raw = _premultiplied_bgra(_render_cursor_image(None))
-            ripple_raws = [_premultiplied_bgra(_render_cursor_image(i / 8.0)) for i in range(9)]
+            ripple_raws = [
+                _premultiplied_bgra(_render_cursor_image(i / float(RIPPLE_FRAMES - 1))) for i in range(RIPPLE_FRAMES)
+            ]
 
             border_bounds: list[int] | None = None
             tracked_hwnd: int | None = None
             cursor_pos: tuple[int, int] | None = None
             active_until = 0.0
-            ripple_idx: int | None = None
-            showing_ripple = False
+            ripple_t0: float | None = None
+            ripple_shown: int | None = None
             glide_state: dict[str, Any] | None = None
+            fade_t0: float | None = None
             last_topmost_at = 0.0
             last_bounds_check_at = 0.0
             msg = MSG()
 
             def _reset_visual_state() -> None:
-                nonlocal border_bounds, tracked_hwnd, cursor_pos, ripple_idx, showing_ripple, glide_state
+                nonlocal border_bounds, tracked_hwnd, cursor_pos, ripple_t0, ripple_shown, glide_state, fade_t0
                 _hide_all()
                 border_bounds = None
                 tracked_hwnd = None
                 cursor_pos = None
-                ripple_idx = None
-                showing_ripple = False
+                ripple_t0 = None
+                ripple_shown = None
                 glide_state = None
+                fade_t0 = None
 
-            def _apply_border_bounds(bounds: list[int]) -> None:
+            def _show_base_cursor(x: int, y: int, alpha: int = 255) -> None:
+                nonlocal ripple_shown
+                cursor_win.set_raw_image(
+                    base_cursor_raw, CURSOR_CANVAS_SIZE, CURSOR_CANVAS_SIZE, x - CURSOR_TIP, y - CURSOR_TIP, alpha
+                )
+                ripple_shown = None
+
+            def _apply_border_bounds(bounds: list[int], alpha: int = 235) -> None:
                 nonlocal border_bounds
                 bx, by, bw, bh = bounds
                 if bw > 20 and bh > 20:
@@ -648,7 +975,7 @@ class VisualOverlay:
                     if new_bounds != border_bounds or not border_win._visible:
                         border_bounds = new_bounds
                         border_img = _render_glow_border_image(new_bounds[2], new_bounds[3])
-                        border_win.set_image(border_img, new_bounds[0], new_bounds[1], constant_alpha=235)
+                        border_win.set_image(border_img, new_bounds[0], new_bounds[1], constant_alpha=alpha)
                     else:
                         border_win.ensure_topmost()
                 else:
@@ -662,6 +989,83 @@ class VisualOverlay:
                     return self._bounds_resolver(hwnd)
                 except Exception:
                     return None
+
+            def _update_hook(want: bool) -> None:
+                nonlocal hook_handle, hook_ref
+                if want and hook_handle is None and self.esc_enabled:
+                    hook_ref = HOOKPROC(_esc_hook)
+                    hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, hook_ref, hinst, 0) or None
+                    if hook_handle is None:
+                        hook_ref = None
+                elif not want and hook_handle is not None:
+                    user32.UnhookWindowsHookEx(hook_handle)
+                    hook_handle = None
+                    hook_ref = None
+
+            def _work_area(anchor: tuple[int, int]) -> tuple[int, int, int, int, float]:
+                hmon = user32.MonitorFromPoint(POINT(int(anchor[0]), int(anchor[1])), MONITOR_DEFAULTTONEAREST)
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+                scale = 1.0
+                if _shcore is not None:
+                    dx, dy = wt.UINT(96), wt.UINT(96)
+                    if _shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                        scale = dx.value / 96.0
+                w = mi.rcWork
+                return w.left, w.top, w.right, w.bottom, scale
+
+            def _update_bar(now: float, show: bool) -> None:
+                if bar_win is None:
+                    return
+                if not show:
+                    if bar_win._visible:
+                        bar_win.hide()
+                    self._bar_rect = None
+                    bar_state["key"] = None
+                    return
+                # Restore hit-testing once the agent's click near the bar has landed.
+                if self._bar_passthrough_until and now >= self._bar_passthrough_until:
+                    self._bar_passthrough_until = 0.0
+                    try:
+                        ex = user32.GetWindowLongPtrW(bar_win.hwnd, GWL_EXSTYLE)
+                        user32.SetWindowLongPtrW(bar_win.hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT)
+                    except Exception:
+                        pass
+                if self._bar_flip_requested:
+                    self._bar_flip_requested = False
+                    bar_state["bottom"] = not bar_state["bottom"]
+                    bar_state["key"] = None
+                anchor = (
+                    (border_bounds[0] + border_bounds[2] // 2, border_bounds[1] + border_bounds[3] // 2)
+                    if border_bounds
+                    else (cursor_pos or (0, 0))
+                )
+                left, top, right, bottom, scale = _work_area(anchor)
+                state = self._control
+                label = ""
+                if tracked_hwnd and state == "running":
+                    buf = ctypes.create_unicode_buffer(64)
+                    user32.GetWindowTextW(tracked_hwnd, buf, 64)
+                    label = buf.value.strip()
+                    if len(label) > 28:
+                        label = label[:27].rstrip() + "…"
+                pt = POINT()
+                hover = None
+                pos = bar_state["pos"]
+                if pos is not None and user32.GetCursorPos(ctypes.byref(pt)):
+                    hover = _bar_hit(pt.x - pos[0], pt.y - pos[1])
+                bar_state["hover"] = hover
+                pulse_step = int((0.5 + 0.5 * math.sin(now * 3.2)) * 6) if state == "running" else 0
+                key = (state, label, hover, pulse_step, round(scale, 2), bar_state["bottom"], left, top, right, bottom)
+                if key == bar_state["key"]:
+                    return
+                img, rects = _render_bar(state, label, hover=hover, pulse=pulse_step / 6.0, scale=scale)
+                x = left + (right - left - img.width) // 2
+                y = (bottom - img.height - int(8 * scale)) if bar_state["bottom"] else top + int(8 * scale)
+                bar_win.set_image(img, x, y, 255)
+                bar_state.update(key=key, rects=rects, pos=(x, y))
+                self._bar_rect = (x, y, x + img.width, y + img.height)
 
             while not stop_ev.is_set():
                 pending_target: tuple[list[int], int | None] | None = None
@@ -688,8 +1092,10 @@ class VisualOverlay:
                         tb, th = pending_target
                         if (tb and len(tb) == 4 and tb[2] > 20 and tb[3] > 20) or th:
                             active_until = time.monotonic() + self._idle_timeout
+                            fade_t0 = None
                     elif cmd == "cursor":
                         active_until = time.monotonic() + self._idle_timeout
+                        fade_t0 = None
                         pending_cursor = payload
 
                 if pending_target is not None:
@@ -698,10 +1104,7 @@ class VisualOverlay:
                     last_bounds_check_at = time.monotonic()
                     if self._bounds_resolver is not None and tracked_hwnd:
                         live = _resolve_live_bounds(tracked_hwnd)
-                        if live is None:
-                            tgt_bounds = [0, 0, 0, 0]
-                        else:
-                            tgt_bounds = live
+                        tgt_bounds = [0, 0, 0, 0] if live is None else live
                     _apply_border_bounds(tgt_bounds)
                     if cursor_win._visible:
                         cursor_win.ensure_topmost()
@@ -709,75 +1112,28 @@ class VisualOverlay:
 
                 if pending_cursor is not None:
                     tx, ty, pulse = pending_cursor
-                    if cursor_pos is None:
+                    now = time.monotonic()
+                    if cursor_pos is None or not cursor_win._visible:
                         cursor_pos = (tx, ty)
                         glide_state = None
-                        cursor_win.set_raw_image(
-                            base_cursor_raw,
-                            CURSOR_CANVAS_SIZE,
-                            CURSOR_CANVAS_SIZE,
-                            tx - CURSOR_TIP,
-                            ty - CURSOR_TIP,
-                            255,
-                        )
-                        showing_ripple = False
-                        ripple_idx = 0 if pulse else None
+                        _show_base_cursor(tx, ty)
+                        ripple_t0 = now if pulse else None
                     else:
                         sx, sy = cursor_pos
-                        if abs(tx - sx) > 2 or abs(ty - sy) > 2:
-                            if showing_ripple or not cursor_win._visible:
-                                cursor_win.set_raw_image(
-                                    base_cursor_raw,
-                                    CURSOR_CANVAS_SIZE,
-                                    CURSOR_CANVAS_SIZE,
-                                    sx - CURSOR_TIP,
-                                    sy - CURSOR_TIP,
-                                    255,
-                                )
-                                showing_ripple = False
-                            glide_state = {
-                                "sx": sx,
-                                "sy": sy,
-                                "tx": tx,
-                                "ty": ty,
-                                "step": 0,
-                                "steps": 4,
-                                "pulse": bool(pulse),
-                            }
-                            ripple_idx = None
+                        dist = math.hypot(tx - sx, ty - sy)
+                        if dist > 2:
+                            if ripple_shown is not None:
+                                _show_base_cursor(sx, sy)
+                            # Duration grows gently with distance so long jumps stay readable.
+                            dur = max(0.14, min(0.38, 0.12 + dist / 2600.0))
+                            glide_state = {"sx": sx, "sy": sy, "tx": tx, "ty": ty, "t0": now, "dur": dur, "pulse": bool(pulse)}
+                            ripple_t0 = None
                         else:
                             glide_state = None
                             cursor_pos = (tx, ty)
-                            if not pulse:
-                                ripple_idx = None
-                                if showing_ripple or not cursor_win._visible:
-                                    cursor_win.set_raw_image(
-                                        base_cursor_raw,
-                                        CURSOR_CANVAS_SIZE,
-                                        CURSOR_CANVAS_SIZE,
-                                        tx - CURSOR_TIP,
-                                        ty - CURSOR_TIP,
-                                        255,
-                                    )
-                                    showing_ripple = False
-                                else:
-                                    cursor_win.update_position_alpha(
-                                        tx - CURSOR_TIP,
-                                        ty - CURSOR_TIP,
-                                        255,
-                                        ensure_topmost=True,
-                                    )
-                            else:
-                                cursor_win.set_raw_image(
-                                    base_cursor_raw,
-                                    CURSOR_CANVAS_SIZE,
-                                    CURSOR_CANVAS_SIZE,
-                                    tx - CURSOR_TIP,
-                                    ty - CURSOR_TIP,
-                                    255,
-                                )
-                                showing_ripple = False
-                                ripple_idx = 0
+                            if ripple_shown is not None or not pulse:
+                                _show_base_cursor(tx, ty)
+                            ripple_t0 = now if pulse else None
                     last_topmost_at = time.monotonic()
 
                 while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
@@ -787,7 +1143,29 @@ class VisualOverlay:
                     user32.DispatchMessageW(ctypes.byref(msg))
 
                 now = time.monotonic()
-                if now < active_until:
+                control = self._control
+                active = now < active_until
+                try:
+                    _update_hook(self.enabled and (active or control == "paused"))
+                except Exception:
+                    pass
+                try:
+                    _update_bar(now, active or control != "running")
+                except Exception as exc:
+                    print(f"[system-operator-overlay] control bar disabled: {exc}", file=sys.stderr)
+                    if bar_win is not None:
+                        bar_win.hide()
+                    bar_win = None
+                    self._bar_rect = None
+
+                if control != "running":
+                    # Human paused/stopped: drop the agent visuals, keep only the bar.
+                    if border_bounds is not None or cursor_win._visible or border_win._visible:
+                        _reset_visual_state()
+                    stop_ev.wait(0.05)
+                    continue
+
+                if active:
                     if tracked_hwnd and self._bounds_resolver is not None and (now - last_bounds_check_at) >= 0.12:
                         last_bounds_check_at = now
                         live = _resolve_live_bounds(tracked_hwnd)
@@ -805,77 +1183,79 @@ class VisualOverlay:
                     if border_bounds is not None and border_win._visible:
                         pulse_val = int(155 + 95 * (0.5 + 0.5 * math.sin(now * 4.5)))
                         border_win.update_position_alpha(
-                            border_bounds[0],
-                            border_bounds[1],
-                            pulse_val,
-                            ensure_topmost=reassert_z,
+                            border_bounds[0], border_bounds[1], pulse_val, ensure_topmost=reassert_z
                         )
 
                     if glide_state is not None:
-                        glide_state["step"] += 1
-                        step = glide_state["step"]
-                        steps = glide_state["steps"]
-                        frac = step / float(steps)
-                        sx = glide_state["sx"]
-                        sy = glide_state["sy"]
-                        tx = glide_state["tx"]
-                        ty = glide_state["ty"]
-                        ix = int(round(sx + (tx - sx) * frac))
-                        iy = int(round(sy + (ty - sy) * frac))
+                        frac = (now - glide_state["t0"]) / glide_state["dur"]
+                        e = _ease_in_out_cubic(frac)
+                        sx, sy, tx, ty = glide_state["sx"], glide_state["sy"], glide_state["tx"], glide_state["ty"]
+                        ix = int(round(sx + (tx - sx) * e))
+                        iy = int(round(sy + (ty - sy) * e))
                         cursor_pos = (ix, iy)
+                        done = frac >= 1.0
                         cursor_win.update_position_alpha(
-                            ix - CURSOR_TIP,
-                            iy - CURSOR_TIP,
-                            255,
-                            ensure_topmost=(reassert_z or step >= steps),
+                            ix - CURSOR_TIP, iy - CURSOR_TIP, 255, ensure_topmost=(reassert_z or done)
                         )
-                        if step >= steps:
+                        if done:
                             cursor_pos = (tx, ty)
-                            if glide_state["pulse"]:
-                                ripple_idx = 0
+                            ripple_t0 = now if glide_state["pulse"] else None
                             glide_state = None
-                    elif ripple_idx is not None and cursor_pos is not None:
-                        if ripple_idx < len(ripple_raws):
-                            cursor_win.set_raw_image(
-                                ripple_raws[ripple_idx],
-                                CURSOR_CANVAS_SIZE,
-                                CURSOR_CANVAS_SIZE,
-                                cursor_pos[0] - CURSOR_TIP,
-                                cursor_pos[1] - CURSOR_TIP,
-                                255,
-                            )
-                            showing_ripple = True
-                            ripple_idx += 1
+                    elif ripple_t0 is not None and cursor_pos is not None:
+                        p = (now - ripple_t0) / RIPPLE_SEC
+                        if p < 1.0:
+                            idx = min(RIPPLE_FRAMES - 1, int(p * RIPPLE_FRAMES))
+                            if idx != ripple_shown:
+                                cursor_win.set_raw_image(
+                                    ripple_raws[idx],
+                                    CURSOR_CANVAS_SIZE,
+                                    CURSOR_CANVAS_SIZE,
+                                    cursor_pos[0] - CURSOR_TIP,
+                                    cursor_pos[1] - CURSOR_TIP,
+                                    255,
+                                )
+                                ripple_shown = idx
                         else:
-                            cursor_win.set_raw_image(
-                                base_cursor_raw,
-                                CURSOR_CANVAS_SIZE,
-                                CURSOR_CANVAS_SIZE,
-                                cursor_pos[0] - CURSOR_TIP,
-                                cursor_pos[1] - CURSOR_TIP,
-                                255,
-                            )
-                            showing_ripple = False
-                            ripple_idx = None
+                            _show_base_cursor(cursor_pos[0], cursor_pos[1])
+                            ripple_t0 = None
                     elif reassert_z and cursor_win._visible:
                         cursor_win.ensure_topmost()
 
                     if reassert_z:
                         last_topmost_at = now
-                else:
-                    if (
-                        border_bounds is not None
-                        or tracked_hwnd is not None
-                        or cursor_pos is not None
-                        or cursor_win._visible
-                        or border_win._visible
-                    ):
+                elif border_win._visible or cursor_win._visible or border_bounds is not None or tracked_hwnd is not None:
+                    # Idle: fade out instead of vanishing abruptly.
+                    if fade_t0 is None:
+                        fade_t0 = now
+                        glide_state = None
+                        ripple_t0 = None
+                    f = (now - fade_t0) / FADE_SEC
+                    if f >= 1.0:
                         _reset_visual_state()
+                    else:
+                        alpha = int(255 * (1.0 - _ease_out_cubic(f)))
+                        if border_bounds is not None and border_win._visible:
+                            border_win.update_position_alpha(border_bounds[0], border_bounds[1], int(alpha * 0.9))
+                        if cursor_pos is not None and cursor_win._visible:
+                            cursor_win.update_position_alpha(cursor_pos[0] - CURSOR_TIP, cursor_pos[1] - CURSOR_TIP, alpha)
+                    stop_ev.wait(0.016)
+                    continue
 
-                stop_ev.wait(0.015 if glide_state is not None else 0.03)
+                stop_ev.wait(0.012 if (glide_state is not None or ripple_t0 is not None) else 0.03)
         except Exception as exc:
             print(f"[system-operator-overlay] error: {exc}", file=sys.stderr)
         finally:
+            try:
+                if hook_handle is not None:
+                    user32.UnhookWindowsHookEx(hook_handle)
+            except Exception:
+                pass
+            if bar_win is not None and bar_win.hwnd:
+                _WINDOW_HANDLERS.pop(int(bar_win.hwnd), None)
+            self._bar_hwnd = None
+            self._bar_rect = None
             _destroy_all()
             if cls_name is not None:
                 user32.UnregisterClassW(cls_name, hinst)
+            if bar_cls_name is not None:
+                user32.UnregisterClassW(bar_cls_name, hinst)

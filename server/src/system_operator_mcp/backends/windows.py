@@ -14,7 +14,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import base64
+import io
+
 import comtypes
+from PIL import Image
 import comtypes.client as cc
 import psutil
 import win32con
@@ -38,6 +42,7 @@ from ..safety import SafetyGuard, SafetyViolation
 from ..snapshots import SnapshotRecord, SnapshotResolutionError, SnapshotStore, diff_elements
 from . import win32_input
 from .base import DesktopBackend
+from .ocr import read_text_lines
 from .overlay import VisualOverlay
 from .win32_input import (
     capture_window_png,
@@ -50,10 +55,13 @@ from .win32_input import (
     get_visible_window_bounds,
     images_differ,
     is_current_process_elevated,
+    input_desktop_status,
     is_interactive_desktop,
     is_pid_elevated,
     is_window_cloaked,
     parse_hwnd,
+    is_button_hwnd,
+    post_button_click,
     post_win32_click,
     post_win32_hover,
     post_win32_scroll,
@@ -63,6 +71,7 @@ from .win32_input import (
     send_mouse_drag,
     send_mouse_move,
     send_mouse_scroll,
+    paste_text,
     send_unicode_text,
     send_win32_set_text,
 )
@@ -137,8 +146,21 @@ INTERACTIVE_ROLES = frozenset(
     }
 )
 
+# Longer text goes through the clipboard (one Ctrl+V) instead of per-character SendInput.
+PASTE_MIN_CHARS = int(os.environ.get("SYSTEM_OPERATOR_PASTE_MIN_CHARS", "120") or "120")
+
 _UIA_MOD_LOCK = threading.Lock()
 _UIA_MOD: Any = None
+
+
+_UIA_E_TIMEOUT = -2146233083  # 0x80131505
+
+
+def _is_uia_timeout(exc: BaseException) -> bool:
+    code = getattr(exc, "hresult", None)
+    if code is None and getattr(exc, "args", None):
+        code = exc.args[0]
+    return code == _UIA_E_TIMEOUT
 
 
 def _get_uia_module() -> Any:
@@ -254,6 +276,8 @@ class WindowsBackend(DesktopBackend):
 
     def health_check(self) -> dict:
         desktop_ok, desktop_msg = is_interactive_desktop()
+        if desktop_ok:
+            desktop_ok, desktop_msg = input_desktop_status()
         uia_ok = False
         uia_msg = ""
         try:
@@ -274,6 +298,18 @@ class WindowsBackend(DesktopBackend):
             "server_elevated": self._self_elevated,
             "displays": get_display_inventory(),
         }
+
+    def desktop_ready(self) -> tuple[bool, str]:
+        return input_desktop_status()
+
+    def list_popups(self, window_id: str) -> list[dict]:
+        win = self._inspect_hwnd(parse_hwnd(window_id), check_elevation=False)
+        if win is None:
+            return []
+        return find_owned_popups(parse_hwnd(window_id), win.pid)
+
+    def control_state(self) -> str:
+        return self._overlay.control_state()
 
     def list_apps(self) -> list[AppInfo]:
         windows = enumerate_windows(include_minimized=True)
@@ -770,16 +806,21 @@ class WindowsBackend(DesktopBackend):
         collected: list[ElementNode] = []
         matched_total = 0
         truncated = False
-        bfs_queue: deque[tuple[Any, int, bool]] = deque([(root, 0, False)])
+        # (element, depth, is_cached, inside_matched_section)
+        bfs_queue: deque[tuple[Any, int, bool, bool]] = deque([(root, 0, False, False)])
         visited = 0
         max_visited = max(1800, max_elements * 15)
+        # A query hit on a container (e.g. a "Export format" group) also returns its child
+        # controls, so one filtered capture shows the section instead of just its label.
+        expand_sections = query_lower is not None and not text_only
 
         while bfs_queue:
             if time.monotonic() > deadline or visited >= max_visited:
                 truncated = True
                 break
-            curr, depth, is_cached = bfs_queue.popleft()
+            curr, depth, is_cached, in_section = bfs_queue.popleft()
             visited += 1
+            child_in_section = in_section
 
             if depth > 0:
                 idx = len(collected)
@@ -789,13 +830,15 @@ class WindowsBackend(DesktopBackend):
                     f"{snapshot_id}:{idx}",
                     idx,
                     cached=is_cached,
-                    query_lower=query_lower,
+                    query_lower=None if in_section else query_lower,
                     text_only=text_only,
                     exclude_offscreen=exclude_offscreen,
                 )
                 if node is not None:
                     matched_total += 1
                     collected.append(node)
+                    if expand_sections:
+                        child_in_section = True
                     if len(collected) >= max_elements:
                         if bfs_queue or depth < max_depth:
                             truncated = True
@@ -807,7 +850,7 @@ class WindowsBackend(DesktopBackend):
                     truncated = True
                 child_cached = cache_req is not None
                 for ch in children:
-                    bfs_queue.append((ch, depth + 1, child_cached))
+                    bfs_queue.append((ch, depth + 1, child_cached, child_in_section))
 
         return collected, matched_total, truncated
 
@@ -966,6 +1009,8 @@ class WindowsBackend(DesktopBackend):
         max_depth: int = 18,
         since: str | None = None,
         region: list[int] | None = None,
+        include_offscreen: bool = True,
+        ocr: bool = False,
     ) -> CaptureResult:
         win, warnings, err = self.resolve_window(app=app, window_id=window_id)
         if win is None:
@@ -993,13 +1038,23 @@ class WindowsBackend(DesktopBackend):
         since_prev = False
 
         if mode in ("ax", "som"):
-            elements, matched, truncated = self._collect_uia_elements(
+            # Minimized windows report every element offscreen, so never filter them.
+            exclude_off = not include_offscreen and not win.is_minimized
+            collect_kwargs = dict(
                 hwnd=hwnd,
                 snapshot_id=snapshot_id,
                 query=query,
                 max_elements=max(1, min(max_elements, 500)),
                 max_depth=max(1, min(max_depth, 32)),
             )
+            elements, matched, truncated = self._collect_uia_elements(**collect_kwargs, exclude_offscreen=exclude_off)
+            if exclude_off and not elements:
+                # Some toolkits flag everything offscreen; fall back to the unfiltered tree.
+                elements, matched, truncated = self._collect_uia_elements(**collect_kwargs)
+            if truncated:
+                warnings.append(
+                    "Element list truncated; pass query='...' to filter, or raise max_elements/max_depth."
+                )
 
         image_b64: str | None = None
         capture_source: str | None = None
@@ -1007,8 +1062,10 @@ class WindowsBackend(DesktopBackend):
         capture_bounds: list[int] | None = None
         scale_factor: list[float] | None = None
 
-        if mode in ("som", "vision") and not win.is_minimized:
-            cap = capture_window_png(hwnd, region=region)
+        ocr_lines: list[str] = []
+        image_format = "png" if ocr else "jpeg"  # OCR needs lossless pixels
+        if (mode in ("som", "vision") or ocr) and not win.is_minimized:
+            cap = capture_window_png(hwnd, region=region, image_format=image_format)
             if cap is not None:
                 image_b64, img_size, capture_bounds, capture_source = cap
                 sx = round(capture_bounds[2] / max(1, img_size[0]), 4)
@@ -1022,6 +1079,15 @@ class WindowsBackend(DesktopBackend):
                     warnings.append(
                         f"Image scaled to {img_size[0]}x{img_size[1]} from bounds {capture_bounds[2]}x{capture_bounds[3]}; pass coordinate_space='image' with snapshot_id='{snapshot_id}' for exact auto-scaling."
                     )
+                if ocr:
+                    lines = read_text_lines(Image.open(io.BytesIO(base64.b64decode(image_b64))))
+                    if lines is None:
+                        warnings.append("OCR unavailable (Windows OCR language pack or winrt packages missing).")
+                    else:
+                        ocr_lines = [
+                            f"{ln['text']!r} @({ln['bounds'][0]},{ln['bounds'][1]},{ln['bounds'][2]},{ln['bounds'][3]})"
+                            for ln in lines
+                        ]
             else:
                 warnings.append("Failed to capture window image.")
 
@@ -1061,6 +1127,8 @@ class WindowsBackend(DesktopBackend):
             removed_refs=removed_refs,
             popups=popups,
             image_base64=image_b64,
+            image_mime_type=f"image/{image_format}",
+            ocr_lines=ocr_lines,
             capture_source=capture_source,
             window_bounds=win.bounds,
             capture_bounds=capture_bounds,
@@ -1434,6 +1502,19 @@ class WindowsBackend(DesktopBackend):
                     # Prefer semantic UIA patterns in order, falling through on COMError
                     invoked_kind: str | None = None
                     pattern_order = [p for p in ("toggle", "select", "invoke", "expand") if p in target_el.patterns]
+                    native_button = (
+                        target_el.role in ("Button", "SplitButton")
+                        and bool(target_el.hwnd)
+                        and target_el.hwnd != hwnd
+                        and "toggle" not in target_el.patterns
+                        and "select" not in target_el.patterns
+                        and win32gui.IsWindow(target_el.hwnd)
+                    )
+                    if native_button:
+                        # Win32/WinForms buttons run their click handler inside a synchronous UIA Invoke.
+                        # If it opens a modal dialog, Invoke blocks and the app answers no UIA requests
+                        # until the dialog closes. A posted click (below) is asynchronous and safe.
+                        pattern_order = []
                     for pat in pattern_order:
                         try:
                             if pat == "toggle":
@@ -1468,7 +1549,21 @@ class WindowsBackend(DesktopBackend):
                                     ep.Collapse()
                                 invoked_kind = "expand"
                                 break
-                        except Exception:
+                        except Exception as exc:
+                            if _is_uia_timeout(exc):
+                                # The call reached the app and is still running there (typically a modal
+                                # dialog). Falling back would press the control a second time.
+                                return ActionResult(
+                                    ok=True,
+                                    action="click",
+                                    delivery_mode="background",
+                                    effect="unverifiable",
+                                    message=(
+                                        f"UIA {pat} on '{element}' timed out: the app is busy, usually because it "
+                                        "opened a modal dialog. Check capture popups; do not click again."
+                                    ),
+                                    details={"pattern": pat, "timed_out": True},
+                                )
                             invoked_kind = None
 
                     if invoked_kind is not None:
@@ -1506,7 +1601,22 @@ class WindowsBackend(DesktopBackend):
                         and not win32gui.IsIconic(target_el.hwnd)
                         and not (target_el.hwnd == hwnd and target_el.role in ("Window", "TitleBar"))
                     ):
-                        if post_win32_click(target_el.hwnd, cx, cy):
+                        is_button = target_el.hwnd != hwnd and is_button_hwnd(target_el.hwnd)
+                        if is_button and not win32gui.IsWindowEnabled(target_el.hwnd):
+                            return ActionResult(
+                                ok=False,
+                                action="click",
+                                delivery_mode="background",
+                                code="disabled",
+                                effect="suspected_noop",
+                                message=f"'{element}' ({target_el.name!r}) is disabled; nothing was clicked.",
+                            )
+                        posted = (
+                            post_button_click(target_el.hwnd)
+                            if is_button
+                            else post_win32_click(target_el.hwnd, cx, cy)
+                        )
+                        if posted:
                             if fg_before and win32gui.GetForegroundWindow() != fg_before:
                                 restore_foreground(fg_before)
                             return ActionResult(
@@ -2012,7 +2122,8 @@ class WindowsBackend(DesktopBackend):
                 send_key_chord("backspace")
                 time.sleep(0.02)
 
-            ok = send_unicode_text(text)
+            pasted = paste_text(text) if len(text) >= PASTE_MIN_CHARS else None
+            ok = pasted if pasted is not None else send_unicode_text(text)
             if ok and press_enter:
                 time.sleep(0.02)
                 ok, _ = send_key_chord("enter")
@@ -2179,7 +2290,7 @@ class WindowsBackend(DesktopBackend):
         scrolls_done = 0
         found = False
         at_end = False
-        prev_cap = capture_window_png(hwnd, max_width=640)
+        prev_cap = capture_window_png(hwnd, max_width=640, image_format="png")
         prev_b64 = prev_cap[0] if prev_cap else None
         stalled = 0
         occluded_screen_crop = False
@@ -2192,7 +2303,7 @@ class WindowsBackend(DesktopBackend):
             if self._uia_text_matches(hwnd, target_text) > 0:
                 found = True
                 break
-            cur_cap = capture_window_png(hwnd, max_width=640)
+            cur_cap = capture_window_png(hwnd, max_width=640, image_format="png")
             cur_b64 = cur_cap[0] if cur_cap else None
             cur_source = cur_cap[3] if cur_cap else None
             if delivery_mode == "background" and cur_source == "screen_crop" and win32gui.GetForegroundWindow() != hwnd:
@@ -3053,7 +3164,9 @@ class WindowsBackend(DesktopBackend):
         visual_change: bool = False,
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
+        abort_on: str | None = None,
     ) -> ActionResult:
+        abort_labels = [lbl.strip() for lbl in (abort_on or "").split(",") if lbl.strip()]
         if app and app.strip():
             try:
                 self._safety.check_window_allowed(app, app)
@@ -3077,7 +3190,7 @@ class WindowsBackend(DesktopBackend):
         if visual_change:
             win0, _, _ = self.resolve_window(app=app, window_id=window_id, check_elevation=False)
             if win0 is not None and not win0.is_minimized:
-                cap0 = capture_window_png(parse_hwnd(win0.window_id), max_width=640)
+                cap0 = capture_window_png(parse_hwnd(win0.window_id), max_width=640, image_format="png")
                 if cap0 is not None:
                     baseline_b64 = cap0[0]
                     last_capture_source = cap0[3]
@@ -3096,7 +3209,7 @@ class WindowsBackend(DesktopBackend):
                         message=exc.message,
                     )
 
-                if q_lower is None and gone_lower is None and not visual_change:
+                if q_lower is None and gone_lower is None and not visual_change and not abort_labels:
                     return ActionResult(
                         ok=True,
                         action="wait_for",
@@ -3108,9 +3221,35 @@ class WindowsBackend(DesktopBackend):
 
                 hwnd = parse_hwnd(win.window_id)
 
+                # Failure labels win over success: check them first on every poll.
+                for label in abort_labels:
+                    rem_abort = deadline - time.monotonic()
+                    if rem_abort <= 0:
+                        break
+                    hit, _, _ = self._collect_uia_elements(
+                        hwnd=hwnd,
+                        snapshot_id="wait",
+                        query=label,
+                        max_elements=1,
+                        max_depth=32,
+                        timeout_sec=max(0.2, min(1.0, rem_abort)),
+                        text_only=True,
+                        exclude_offscreen=True,
+                    )
+                    if hit:
+                        return ActionResult(
+                            ok=False,
+                            action="wait_for",
+                            code="aborted",
+                            effect="confirmed",
+                            verified=True,
+                            message=f"Failure label '{label}' appeared in '{win.title}'.",
+                            details={"window": win.model_dump(), "abort_label": label},
+                        )
+
                 if visual_change and not visual_ok:
                     if not win.is_minimized:
-                        cap_now = capture_window_png(hwnd, max_width=640)
+                        cap_now = capture_window_png(hwnd, max_width=640, image_format="png")
                         if cap_now is not None:
                             cur_b64 = cap_now[0]
                             last_capture_source = cap_now[3]

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import inspect
 import json
 import os
 import threading
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
@@ -27,26 +31,155 @@ from .safety import SafetyGuard, SafetyViolation
 from .snapshots import SnapshotResolutionError, SnapshotStore
 
 SERVER_INSTRUCTIONS = (
-    "System Operator desktop GUI driver. Route CLI/file/data work to native terminal/file tools "
-    "and web page DOM work to browser tools first. Use these tools ONLY for native desktop apps. "
-    "Workflow: 1) capture(mode='ax') first (stay in mode='ax' on text-only models); 2) act with "
-    "opaque snapshot_id:N handles in delivery_mode='background'; 3) verify via read-back or fresh "
-    "capture() at checkpoints; 4) climb to pixel or delivery_mode='foreground' only on explicit escalation signal."
+    "Native desktop GUI driver. Use shell/file tools for files and data, browser tools for web pages; "
+    "use these only for native desktop apps. Loop: capture(app=..., mode='ax') -> act(...) or run_steps(...) "
+    "-> read the returned capture_after diff (no separate capture needed). Use element handles like 's1:4' "
+    "or name=. Escalate to delivery_mode='foreground' or mode='som' pixels only when a result says so."
 )
+
+
+DEFAULT_MAX_ELEMENTS = 60
+ACTION_SETTLE_SEC = 0.15
+
+ActAction = Literal["click", "type_text", "press_key", "set_value", "scroll", "drag", "hover", "file_dialog"]
+MAX_BATCH_STEPS = 15
+MAX_PLAN_STEPS = 2000
+
+# Next step per failure code: (who acts, what to do). Attached only to failed results.
+RECOVERY: dict[str, tuple[str, str]] = {
+    "stale": ("agent", "capture() the window again and use the new handles; nothing was sent."),
+    "not_found": ("agent", "capture() (or list_windows) to see what exists, then retarget; nothing was sent."),
+    "invalid_args": ("agent", "fix the arguments named in the message and retry once; nothing was sent."),
+    "background_unavailable": ("agent", "retry once with delivery_mode='foreground'."),
+    "verification_failed": ("agent", "check capture_after; for Electron/WebView inputs use type_text with clear_first=True, delivery_mode='foreground'."),
+    "focus_failed": ("agent", "focus_window(raise_window=True), then retry once."),
+    "input_failed": ("human", "GUI input is being swallowed; switch to files/CLI or ask the user to do this step."),
+    "uipi_denied": ("human", "the target runs as admin; ask the user to do this step or run the client elevated."),
+    "read_only": ("agent", "this control is read-only; find the editable control or another path."),
+    "disabled": ("agent", "the control is disabled; complete the step that enables it first."),
+    "launch_failed": ("agent", "check the program path/name; nothing was started."),
+    "timeout": ("agent", "inspect capture_after; never replay the earlier action blindly."),
+    "aborted": ("agent", "the app showed a failure label; read capture_after and report or fix the cause."),
+    "blocked_safety": ("agent", "this input is blocked by policy; choose a different action."),
+    "blocked_sensitive_app": ("human", "sensitive window (passwords/UAC/security); ask the user to do it."),
+    "budget_exceeded": ("human", "action budget used up; summarize progress and ask the user to continue."),
+    "loop_detected": ("agent", "repeated no-op on the same target; escalate (foreground/pixels) or stop."),
+    "paused_by_user": ("human", "the user paused control; wait and ask them to press Resume on the control bar."),
+    "stopped_by_user": ("human", "the user stopped you (Esc/Stop); stop, report what was done, and wait for instructions."),
+    "desktop_unavailable": ("human", "the screen is locked, a secure prompt is up, or the client runs on a hidden desktop; ask the user."),
+    "dialog_not_found": ("agent", "click the app's Open/Save/Browse control first, then retry file_dialog."),
+    "confirm_required": ("agent", "a confirmation (e.g. overwrite) appeared; ask the user before accepting it."),
+    "dialog_still_open": ("agent", "capture the dialog window to read its error; do not resend blindly."),
+    "plan_step_unconfirmed": ("agent", "capture() to check whether the pending step landed, then rerun with resolve_pending='landed' or 'none'."),
+    "ledger_mismatch": ("agent", "the plan changed; use a new ledger_file."),
+    "unsupported_platform": ("human", "this backend only supports Windows."),
+}
+
+
+def _with_recovery(payload: dict[str, Any]) -> dict[str, Any]:
+    if not payload.get("ok", True) and payload.get("code") in RECOVERY:
+        by, step = RECOVERY[payload["code"]]
+        payload["recovery"] = {"by": by, "next": step}
+    return payload
+
+
+class _TimingLog:
+    """Bounded local JSONL of per-call timings: service time and the gap since the previous call.
+
+    Records only tool/action names, outcome codes and milliseconds; never screen text, values or paths.
+    The gap approximates model/host time between calls, the part that dominates wall time.
+    """
+
+    def __init__(self) -> None:
+        self.enabled = os.environ.get("SYSTEM_OPERATOR_TIMINGS", "1").strip() != "0"
+        default_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "system-operator"
+        self.path = Path(os.environ.get("SYSTEM_OPERATOR_TIMINGS_FILE") or default_dir / "timings.jsonl")
+        self.max_bytes = 1_000_000
+        self._lock = threading.Lock()
+        self._last_end: float | None = None
+        self._session = f"{os.getpid()}-{int(time.time())}"
+
+    def record(self, tool: str, action: str | None, ok: bool | None, code: str | None, t0: float, t1: float) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            gap = None if self._last_end is None else round((t0 - self._last_end) * 1000, 1)
+            self._last_end = t1
+            row = {
+                "ts": round(time.time(), 3),
+                "session": self._session,
+                "tool": tool,
+                "action": action,
+                "ok": ok,
+                "code": code,
+                "ms": round((t1 - t0) * 1000, 1),
+                "gap_ms": gap,
+            }
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.exists() and self.path.stat().st_size > self.max_bytes:
+                    os.replace(self.path, self.path.with_suffix(".jsonl.1"))
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({k: v for k, v in row.items() if v is not None}) + "\n")
+            except OSError:
+                pass  # timing is best-effort; never fail a tool call over it
+
+
+def _outcome(result: Any) -> tuple[bool | None, str | None]:
+    try:
+        if isinstance(result, CallToolResult) and result.content and result.content[0].type == "text":
+            data = json.loads(result.content[0].text)
+        elif isinstance(result, dict):
+            data = result
+        else:
+            return None, None
+        return data.get("ok"), data.get("code")
+    except Exception:
+        return None, None
 
 
 def _json_text(payload: Any) -> TextContent:
     return TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))
 
 
-def _format_capture_payload(cap: CaptureResult) -> dict[str, Any]:
-    """Serialize CaptureResult into a token-lean dict using compact element lines."""
-    data = cap.model_dump(exclude_none=True, exclude={"elements"})
-    if not cap.popups:
-        data.pop("popups", None)
-    if not cap.image_base64:
+_SLIM_WINDOW_KEYS = ("window_id", "title", "is_foreground")
+
+
+def _format_capture_payload(
+    cap: CaptureResult,
+    sent_windows: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Serialize CaptureResult into a token-lean dict using compact element lines.
+
+    Default-valued fields are dropped. With sent_windows, a window already described
+    unchanged earlier in the session is reduced to window_id/title/is_foreground.
+    """
+    data = cap.model_dump(exclude_none=True, exclude_defaults=True, exclude={"elements", "window", "window_bounds"})
+    data["ok"] = cap.ok
+    data["mode"] = cap.mode
+    if cap.ok:
+        data.pop("message", None)  # "Captured '<title>'..." repeats the window block
+    if cap.image_base64 and cap.mode in ("som", "vision"):
+        data["image_mime_type"] = cap.image_mime_type
+    else:
         data.pop("image_mime_type", None)
+    if cap.total_matched == cap.element_count:
+        data.pop("total_matched", None)
+    if cap.window is not None:
+        win = cap.window.model_dump(exclude_none=True, exclude_defaults=True)
+        win["window_id"] = cap.window.window_id
+        if sent_windows is not None:
+            stable = {k: v for k, v in win.items() if k != "is_foreground"}
+            if sent_windows.get(cap.window.window_id) == stable:
+                win = {k: getattr(cap.window, k) for k in _SLIM_WINDOW_KEYS}
+            else:
+                sent_windows[cap.window.window_id] = stable
+        data["window"] = win
     data["elements"] = [el.to_compact_line() for el in cap.elements]
+    if cap.ocr_lines:
+        data["ocr_lines"] = cap.ocr_lines  # bounds are image pixels: use coordinate_space='image'
+    if cap.since_previous and not cap.elements and not cap.removed_refs:
+        data["note"] = "No element changes since the previous capture of this window."
     return data
 
 
@@ -75,8 +208,11 @@ def _append_capture_image(
     )
 
 
-def _capture_to_tool_result(cap: CaptureResult) -> CallToolResult:
-    data = _format_capture_payload(cap)
+def _capture_to_tool_result(
+    cap: CaptureResult,
+    sent_windows: dict[str, dict[str, Any]] | None = None,
+) -> CallToolResult:
+    data = _with_recovery(_format_capture_payload(cap, sent_windows))
     content: list[TextContent | ImageContent] = []
     _append_capture_image(content, cap, data)
     content.insert(0, _json_text(data))
@@ -86,10 +222,11 @@ def _capture_to_tool_result(cap: CaptureResult) -> CallToolResult:
 def _action_to_tool_result(
     res: ActionResult,
     follow_up: CaptureResult | None = None,
+    sent_windows: dict[str, dict[str, Any]] | None = None,
 ) -> CallToolResult:
-    payload = res.model_dump(exclude_none=True)
+    payload = _with_recovery(res.model_dump(exclude_none=True))
     if follow_up is not None:
-        payload["capture_after"] = _format_capture_payload(follow_up)
+        payload["capture_after"] = _format_capture_payload(follow_up, sent_windows)
 
     content: list[TextContent | ImageContent] = []
     _append_capture_image(content, follow_up, payload.get("capture_after") if follow_up is not None else None)
@@ -148,6 +285,10 @@ class DesktopRuntime:
             else:
                 self.safety = self.backend._safety
         self._tls = threading.local()
+        # Per-window capture options reused by post-action diffs so they compare like with like.
+        self._capture_opts: dict[str, dict[str, Any]] = {}
+        # Window descriptions already sent to the model (for slim repeats).
+        self.sent_windows: dict[str, dict[str, Any]] = {}
 
     def health_check(self) -> dict[str, Any]:
         info = self.backend.health_check()
@@ -191,10 +332,12 @@ class DesktopRuntime:
         window_id: str | None = None,
         mode: CaptureMode = "ax",
         query: str | None = None,
-        max_elements: int = 120,
+        max_elements: int = DEFAULT_MAX_ELEMENTS,
         max_depth: int = 18,
         since: str | None = None,
         region: list[int] | None = None,
+        include_offscreen: bool = False,
+        ocr: bool = False,
     ) -> CaptureResult:
         if since is not None and since != "latest":
             return CaptureResult(
@@ -227,9 +370,18 @@ class DesktopRuntime:
             max_depth=max_depth,
             since=since,
             region=region,
+            include_offscreen=include_offscreen,
+            ocr=ocr,
         )
         if cap.ok:
             self.safety.record_capture()
+            if cap.window is not None and mode in ("ax", "som") and region is None:
+                self._capture_opts[cap.window.window_id] = {
+                    "query": query,
+                    "max_elements": max_elements,
+                    "max_depth": max_depth,
+                    "include_offscreen": include_offscreen,
+                }
         return cap
 
     def _run_mutation(
@@ -238,11 +390,18 @@ class DesktopRuntime:
         target_key: str,
         fn: Callable[[], ActionResult],
         precheck: Callable[[], None] | None = None,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_window_id: str | None | Callable[[], str | None] = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
+        """Run fn under safety guards.
+
+        capture_after: True = always observe; False = never; None (auto) = observe only when
+        the target window is known (never silently captures whatever happens to be in front).
+        The observation is a since='latest' diff when the window was captured before.
+        """
         try:
+            self._gate()
             if precheck is not None:
                 precheck()
             self.safety.before_mutation(target_key)
@@ -270,9 +429,31 @@ class DesktopRuntime:
         self._tls.last_window_id = resolved_cap_win
 
         follow_up: CaptureResult | None = None
-        if capture_after and res.ok:
-            follow_up = self.capture(window_id=resolved_cap_win, mode=capture_mode)
+        if res.ok and (capture_after or (capture_after is None and resolved_cap_win)):
+            follow_up = self._observe_after_action(resolved_cap_win, capture_mode)
         return res, follow_up
+
+    def _gate(self) -> None:
+        """Refuse input while the human has paused/stopped control or the input desktop is unusable."""
+        state = self.backend.control_state()
+        if state == "paused":
+            raise SafetyViolation("paused_by_user", "The user paused agent control on the control bar. No input was sent.")
+        if state == "stopped":
+            raise SafetyViolation("stopped_by_user", "The user stopped agent control (Esc or Stop). No input was sent.")
+        ok, detail = self.backend.desktop_ready()
+        if not ok:
+            raise SafetyViolation("desktop_unavailable", f"{detail} No input was sent.")
+
+    def _observe_after_action(
+        self, window_id: str | None, mode: CaptureMode, settle_sec: float | None = None
+    ) -> CaptureResult:
+        """Capture a diff of window_id after an action, reusing that window's last capture options."""
+        if settle_sec is None:
+            settle_sec = getattr(self._tls, "settle_sec", None)
+        # let async UI (UIA invoke, Electron re-render) catch up
+        time.sleep(ACTION_SETTLE_SEC if settle_sec is None else settle_sec)
+        opts = self._capture_opts.get(window_id, {}) if window_id else {}
+        return self.capture(window_id=window_id, mode=mode, since="latest", **opts)
 
     def _window_id_from_element(
         self,
@@ -505,7 +686,7 @@ class DesktopRuntime:
         clicks: int = 1,
         delivery_mode: DeliveryMode = "background",
         bring_to_front: bool = False,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         resolved_win_box: list[str | None] = [
@@ -555,7 +736,7 @@ class DesktopRuntime:
         automation_id: str | None = None,
         role: str | None = None,
         delivery_mode: DeliveryMode = "background",
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         if not isinstance(value, str):
@@ -620,7 +801,7 @@ class DesktopRuntime:
         press_enter: bool = False,
         delivery_mode: DeliveryMode = "background",
         bring_to_front: bool = False,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         if not isinstance(text, str):
@@ -684,7 +865,7 @@ class DesktopRuntime:
         role: str | None = None,
         delivery_mode: DeliveryMode | None = None,
         bring_to_front: bool = False,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         if not isinstance(keys, str):
@@ -764,7 +945,7 @@ class DesktopRuntime:
         delivery_mode: DeliveryMode = "background",
         bring_to_front: bool = False,
         until_text: str | None = None,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
@@ -828,7 +1009,7 @@ class DesktopRuntime:
         app: str | None = None,
         delivery_mode: DeliveryMode = "foreground",
         bring_to_front: bool = False,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         resolved_win_box: list[str | None] = [
@@ -879,6 +1060,7 @@ class DesktopRuntime:
         target_key = f"focus:{window_id or app or 'fg'}"
         try:
             if raise_window:
+                self._gate()
                 self.safety.before_mutation(target_key)
             res = self.backend.focus_window(app=app, window_id=window_id, raise_window=raise_window)
         except (SafetyViolation, SnapshotResolutionError) as exc:
@@ -900,7 +1082,7 @@ class DesktopRuntime:
         app_hint: str | None = None,
         wait_ms: int = 5000,
         keep_background: bool = True,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> tuple[ActionResult, CaptureResult | None]:
         if not isinstance(program, str) or not program.strip():
@@ -927,6 +1109,7 @@ class DesktopRuntime:
             )
         target_key = f"launch:{program}"
         try:
+            self._gate()
             self.safety.check_window_allowed(Path(program).name, app_hint or "")
             self.safety.check_text_input(" ".join([program, *(args or [])]))
             self.safety.before_mutation(target_key)
@@ -947,7 +1130,7 @@ class DesktopRuntime:
             )
         self.safety.record_effect(target_key, res.effect)
         follow_up: CaptureResult | None = None
-        if capture_after and res.ok:
+        if capture_after is not False and res.ok:
             win_info = res.details.get("window")
             if isinstance(win_info, dict) and win_info.get("window_id"):
                 self._tls.last_window_id = win_info["window_id"]
@@ -961,11 +1144,19 @@ class DesktopRuntime:
         text: str | None = None,
         text_gone: str | None = None,
         visual_change: bool = False,
+        tree_change: bool = False,
+        abort_on: str | None = None,
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
-    ) -> ActionResult:
+        capture_after: bool | None = None,
+    ) -> tuple[ActionResult, CaptureResult | None]:
+        """Wait for a condition, then (by default) return a diff of the window so no extra capture is needed."""
+        if tree_change:
+            if text or text_gone or visual_change or abort_on:
+                return self._fail("wait_for", "invalid_args", "tree_change cannot be combined with other conditions."), None
+            return self._wait_tree_change(window_id, app, timeout_ms, poll_interval_ms, capture_after)
         try:
-            return self.backend.wait_for(
+            res = self.backend.wait_for(
                 store=self.store,
                 window_id=window_id,
                 app=app,
@@ -974,192 +1165,502 @@ class DesktopRuntime:
                 visual_change=visual_change,
                 timeout_ms=timeout_ms,
                 poll_interval_ms=poll_interval_ms,
+                abort_on=abort_on,
             )
         except (SafetyViolation, SnapshotResolutionError) as exc:
-            return ActionResult(
-                ok=False,
-                action="wait_for",
-                code=exc.code,
-                effect="suspected_noop",
-                message=exc.message,
+            return self._fail("wait_for", exc.code, exc.message), None
+        if capture_after is False or res.code in ("blocked_sensitive_app", "invalid_args"):
+            return res, None
+        win_info = res.details.get("window") if isinstance(res.details, dict) else None
+        wid = win_info.get("window_id") if isinstance(win_info, dict) else window_id
+        if wid is None and app:
+            try:
+                wid = self._resolve_window_id(app=app)
+            except SnapshotResolutionError:
+                wid = None
+        if wid is None:
+            return res, None
+        return res, self._observe_after_action(wid, "ax", settle_sec=0.0)
+
+    def _wait_tree_change(
+        self,
+        window_id: str | None,
+        app: str | None,
+        timeout_ms: int,
+        poll_interval_ms: int,
+        capture_after: bool | None,
+    ) -> tuple[ActionResult, CaptureResult | None]:
+        """Poll since='latest' diffs until the window's element list changes."""
+        try:
+            wid = self._resolve_window_id(app=app, window_id=window_id)
+        except SnapshotResolutionError as exc:
+            return self._fail("wait_for", exc.code, exc.message), None
+        opts = self._capture_opts.get(wid, {})
+        if self.store.get_latest_for_window(wid) is None:
+            base = self.capture(window_id=wid, **opts)
+            if not base.ok:
+                return self._fail("wait_for", base.code or "not_found", base.message), None
+        deadline = time.monotonic() + max(0.2, min(timeout_ms, 300000) / 1000.0)
+        interval = max(0.15, min(poll_interval_ms, 5000) / 1000.0)
+        while True:
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+            cap = self.capture(window_id=wid, since="latest", **opts)
+            if not cap.ok:
+                return self._fail("wait_for", cap.code or "not_found", cap.message), None
+            if cap.elements or cap.removed_refs:
+                res = ActionResult(
+                    ok=True,
+                    action="wait_for",
+                    effect="confirmed",
+                    verified=True,
+                    message="Element list changed.",
+                    details={"window": {"window_id": wid}},
+                )
+                return res, (None if capture_after is False else cap)
+            if time.monotonic() >= deadline:
+                res = self._fail("wait_for", "timeout", f"No element change within {timeout_ms}ms.")
+                return res, (None if capture_after is False else cap)
+
+    @staticmethod
+    def _fail(action: str, code: str, message: str, **details: Any) -> ActionResult:
+        return ActionResult(
+            ok=False, action=action, code=code, effect="suspected_noop", message=message, details=dict(details)
+        )
+
+    def file_dialog(
+        self,
+        text: str,
+        window_id: str | None = None,
+        app: str | None = None,
+        capture_after: bool | None = None,
+        capture_mode: CaptureMode = "ax",
+    ) -> tuple[ActionResult, CaptureResult | None]:
+        """Fill an already-open Open/Save picker owned by window_id/app with the path `text` and confirm it.
+
+        The filename is set through UI Automation (no keystrokes, so IME/autocomplete cannot mangle it)
+        and read back before the Open/Save button is pressed. An overwrite/confirmation prompt is never
+        accepted automatically.
+        """
+        if not isinstance(text, str) or not text.strip():
+            return self._fail("file_dialog", "invalid_args", "text must be the full file path."), None
+        owner_box: list[str | None] = [window_id]
+
+        def _exec() -> ActionResult:
+            owner = self._resolve_window_id(app=app, window_id=window_id)
+            owner_box[0] = owner
+            dlg = self._find_file_dialog(owner)
+            if dlg is None:
+                return self._fail("file_dialog", "dialog_not_found", f"No open file picker is owned by window '{owner}'.")
+            field = None
+            for aid in ("1148", "1001"):  # Open dialog / Save dialog file-name edit
+                try:
+                    field, _ = self._resolve_element_ref(window_id=dlg, automation_id=aid, role="Edit")
+                    break
+                except SnapshotResolutionError:
+                    continue
+            if field is None:
+                try:
+                    field, _ = self._resolve_element_ref(window_id=dlg, name="File name", role="Edit")
+                except SnapshotResolutionError:
+                    return self._fail("file_dialog", "not_found", "The picker has no file-name field.", dialog=dlg)
+            sv = self.backend.set_value(store=self.store, element=field, value=text, delivery_mode="background")
+            if not sv.ok:
+                return sv.model_copy(update={"action": "file_dialog"})
+            try:
+                # id "1" is the default Open/Save button (a SplitButton on modern pickers).
+                ok_btn, _ = self._resolve_element_ref(window_id=dlg, automation_id="1")
+            except SnapshotResolutionError:
+                return self._fail("file_dialog", "not_found", "The picker has no Open/Save button.", dialog=dlg)
+            ck = self.backend.click(store=self.store, element=ok_btn, window_id=dlg, delivery_mode="background")
+            if not ck.ok:
+                return ck.model_copy(update={"action": "file_dialog"})
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if not any(p.get("window_id") == dlg for p in self.backend.list_popups(owner)):
+                    return ActionResult(
+                        ok=True,
+                        action="file_dialog",
+                        effect="confirmed",
+                        verified=True,
+                        message=f"Picker accepted '{Path(text).name}' and closed.",
+                        details={"dialog": dlg},
+                    )
+                confirm = [p for p in self.backend.list_popups(dlg) if p.get("class_name") == "#32770"]
+                if confirm:
+                    return self._fail(
+                        "file_dialog",
+                        "confirm_required",
+                        f"A confirmation appeared: '{confirm[0].get('title', '')}'. It was not accepted.",
+                        dialog=confirm[0].get("window_id"),
+                    )
+                time.sleep(0.15)
+            return self._fail(
+                "file_dialog", "dialog_still_open", "The picker is still open (invalid path or an error message).", dialog=dlg
             )
+
+        return self._run_mutation(
+            "file_dialog",
+            f"file_dialog:{window_id or app or 'fg'}",
+            _exec,
+            precheck=lambda: self.safety.check_text_input(text),
+            capture_after=capture_after,
+            capture_window_id=lambda: owner_box[0],
+            capture_mode=capture_mode,
+        )
+
+    def _find_file_dialog(self, owner: str, timeout_sec: float = 8.0) -> str | None:
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            dialogs = [p for p in self.backend.list_popups(owner) if p.get("class_name") == "#32770"]
+            if dialogs:
+                dialogs.sort(key=lambda p: not p.get("owned", False))
+                return dialogs[0]["window_id"]
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.15)
+
+    def _action_handlers(self) -> dict[str, Callable[..., tuple[ActionResult, CaptureResult | None]]]:
+        return {
+            "click": self.click,
+            "type_text": self.type_text,
+            "press_key": self.press_key,
+            "set_value": self.set_value,
+            "scroll": self.scroll,
+            "drag": self.drag,
+            "hover": self.hover,
+            "file_dialog": self.file_dialog,
+        }
+
+    def _step_handler(self, tool: str) -> Callable[..., tuple[ActionResult, CaptureResult | None]] | None:
+        if tool == "launch_app":
+            return self.launch_app
+        if tool == "wait_for":
+            return self.wait_for
+        return self._action_handlers().get(tool)
+
+    def _normalize_args(self, tool: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Drop None values, map shared names per action, and check them against the handler signature."""
+        handler = self._step_handler(tool)
+        if handler is None:
+            names = ", ".join([*self._action_handlers(), "launch_app", "wait_for"])
+            return {}, f"Unknown action/tool '{tool}'. Use one of: {names}."
+        kw = {k: v for k, v in args.items() if v is not None}
+        kw.pop("settle_ms", None)
+        if tool == "set_value" and "text" in kw:
+            kw.setdefault("value", kw.pop("text"))
+        if tool == "drag":
+            if "element" in kw:
+                kw.setdefault("from_element", kw.pop("element"))
+            if "coordinate" in kw:
+                kw.setdefault("from_coordinate", kw.pop("coordinate"))
+        accepted = inspect.signature(handler).parameters
+        unknown = sorted(k for k in kw if k not in accepted)
+        missing = [n for n, p in accepted.items() if p.default is p.empty and n not in kw]
+        problems = []
+        if unknown:
+            problems.append(f"does not take: {', '.join(unknown)}")
+        if missing:
+            shown = ["text" if (tool == "set_value" and n == "value") else n for n in missing]
+            problems.append(f"requires: {', '.join(shown)}")
+        return kw, (f"'{tool}' " + "; ".join(problems) + ".") if problems else None
+
+    def act(self, action: str, args: dict[str, Any]) -> tuple[ActionResult, CaptureResult | None]:
+        """Dispatch one UI action by name. None-valued args fall back to that action's own defaults.
+
+        Shared argument names are mapped per action: set_value takes `text` as its value, and drag
+        takes `element`/`coordinate` as its start point. settle_ms overrides the pause before the diff.
+        """
+        if action not in self._action_handlers():
+            known = ", ".join(self._action_handlers())
+            return self._fail(str(action), "invalid_args", f"Unknown action '{action}'. Use one of: {known}."), None
+        kw, problem = self._normalize_args(action, args)
+        if problem:
+            return self._fail(action, "invalid_args", f"Action {problem}"), None
+        settle_ms = args.get("settle_ms")
+        if settle_ms is not None:
+            if not isinstance(settle_ms, int) or isinstance(settle_ms, bool) or not 0 <= settle_ms <= 2000:
+                return self._fail(action, "invalid_args", "settle_ms must be an integer 0..2000."), None
+            self._tls.settle_sec = settle_ms / 1000.0
+        try:
+            return self._action_handlers()[action](**kw)
+        finally:
+            self._tls.settle_sec = None
+
+    def _validate_steps(
+        self, steps: list[Any], offset: int = 0
+    ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        """Check every step before any input is sent; return (normalized steps, first error entry)."""
+        parsed: list[tuple[str, dict[str, Any]]] = []
+        for idx, raw_step in enumerate(steps, start=offset):
+            step = raw_step.model_dump() if isinstance(raw_step, BatchStep) else raw_step
+            err: str | None = None
+            tool: Any = None
+            args: dict[str, Any] = {}
+            if not isinstance(step, dict):
+                err = "Each step must be an object with 'tool' and optional 'args'."
+            else:
+                tool = step.get("tool")
+                raw_args = step.get("args")
+                if raw_args is not None and not isinstance(raw_args, dict):
+                    err = "step['args'] must be a JSON object."
+                else:
+                    args = dict(raw_args or {})
+                    if tool == "act":
+                        tool = args.pop("action", None)
+                    _, err = self._normalize_args(str(tool), args)
+            if err:
+                return parsed, {"step": idx, "tool": tool, "ok": False, "code": "invalid_args", "message": err}
+            parsed.append((str(tool), args))
+        return parsed, None
+
+    def _run_one_step(
+        self, idx: int, tool: str, args: dict[str, Any], inferred_win: str | None
+    ) -> tuple[dict[str, Any], bool, str | None]:
+        """Execute one validated batch step (no per-step capture); return (result entry, ok, inferred window)."""
+        args = dict(args)
+        args["capture_after"] = False  # the batch observes once at the end
+        has_explicit_target = any(
+            args.get(k) is not None for k in ("window_id", "app", "element", "from_element", "to_element", "snapshot_id")
+        )
+        if inferred_win is not None and not has_explicit_target and tool != "launch_app":
+            args["window_id"] = inferred_win
+        elif inferred_win is None:
+            if args.get("window_id"):
+                inferred_win = args["window_id"]
+            elif isinstance(args.get("element"), str):
+                inferred_win = self._window_id_from_element(args["element"], None)
+            elif isinstance(args.get("from_element"), str) or isinstance(args.get("to_element"), str):
+                inferred_win = self._window_id_from_element(args.get("from_element") or args.get("to_element"), None)
+            elif args.get("coordinate_space") == "image" or args.get("snapshot_id"):
+                inferred_win = self._window_id_from_element(None, None, "image", args.get("snapshot_id"))
+
+        self._tls.last_window_id = None
+        try:
+            if tool == "launch_app":
+                res, _ = self.launch_app(**self._normalize_args(tool, args)[0])
+            elif tool == "wait_for":
+                res, _ = self.wait_for(**self._normalize_args(tool, args)[0])
+            else:
+                res, _ = self.act(tool, args)
+        except TypeError as exc:
+            res = self._fail(tool, "invalid_args", str(exc))
+
+        if res.ok and isinstance(res.details.get("window"), dict) and (tool == "launch_app" or inferred_win is None):
+            inferred_win = res.details["window"].get("window_id") or inferred_win
+        elif res.ok and inferred_win is None:
+            inferred_win = getattr(self._tls, "last_window_id", None) or inferred_win
+
+        if res.ok:
+            entry: dict[str, Any] = {
+                "step": idx,
+                "tool": tool,
+                "ok": True,
+                "effect": res.effect,
+                "verified": res.verified,
+                "message": res.message,
+            }
+            if res.details:
+                entry["details"] = res.details
+        else:
+            entry = _with_recovery({"step": idx, "tool": tool, **res.model_dump(exclude_none=True)})
+        return entry, res.ok, inferred_win
+
+    def _finish_batch(
+        self,
+        summary: dict[str, Any],
+        inferred_win: str | None,
+        observe_after: bool,
+        capture_mode: CaptureMode,
+        query: str | None,
+    ) -> CallToolResult:
+        final_cap: CaptureResult | None = None
+        if observe_after and inferred_win is not None:
+            if query is None:
+                final_cap = self._observe_after_action(inferred_win, capture_mode)
+            else:
+                final_cap = self.capture(window_id=inferred_win, mode=capture_mode, query=query)
+        if final_cap is not None:
+            summary["observation"] = _format_capture_payload(final_cap, self.sent_windows)
+        content: list[TextContent | ImageContent] = []
+        _append_capture_image(content, final_cap, summary.get("observation") if final_cap is not None else None)
+        content.insert(0, _json_text(summary))
+        return CallToolResult(content=content, isError=False)
 
     def run_steps(
         self,
-        steps: list[BatchStep | dict[str, Any]],
+        steps: list[BatchStep | dict[str, Any]] | None = None,
         observe_after: bool = True,
         window_id: str | None = None,
         capture_mode: CaptureMode = "ax",
         query: str | None = None,
+        plan_file: str | None = None,
+        ledger_file: str | None = None,
+        checkpoint_every: int = 4,
+        resolve_pending: str | None = None,
     ) -> CallToolResult:
-        """Execute deterministic action sequence, stopping on first failure, with optional final capture."""
+        """Execute a validated step sequence, stopping on first failure, with one observation at the end.
+
+        With plan_file + ledger_file, runs a long JSON plan instead (see run_plan).
+        """
+        if plan_file is not None:
+            return self.run_plan(
+                plan_file, ledger_file, window_id, observe_after, capture_mode, query, checkpoint_every, resolve_pending
+            )
         if not steps:
             return CallToolResult(
                 content=[_json_text({"ok": False, "code": "invalid_args", "message": "steps cannot be empty."})]
             )
-        if len(steps) > 15:
-            return CallToolResult(
-                content=[_json_text({"ok": False, "code": "invalid_args", "message": "Maximum 15 steps per batch."})]
-            )
+        if len(steps) > MAX_BATCH_STEPS:
+            message = f"Maximum {MAX_BATCH_STEPS} steps per batch; use plan_file for longer sequences."
+            return CallToolResult(content=[_json_text({"ok": False, "code": "invalid_args", "message": message})])
+
+        parsed, error = self._validate_steps(list(steps))
+        if error is not None:
+            summary = {
+                "ok": False,
+                "completed_steps": 0,
+                "total_steps": len(steps),
+                "stopped_at": error["step"],
+                "message": "Batch rejected before any input was sent.",
+                "results": [_with_recovery(error)],
+            }
+            return CallToolResult(content=[_json_text(summary)], isError=False)
 
         results: list[dict[str, Any]] = []
         inferred_win = window_id
-        all_ok = True
         stopped_at: int | None = None
-
-        dispatch: dict[str, Callable[..., tuple[ActionResult, CaptureResult | None]]] = {
-            "launch_app": self.launch_app,
-            "hover": self.hover,
-            "click": self.click,
-            "set_value": self.set_value,
-            "type_text": self.type_text,
-            "press_key": self.press_key,
-            "scroll": self.scroll,
-            "drag": self.drag,
-        }
-
-        for idx, raw_step in enumerate(steps):
-            step = raw_step.model_dump() if isinstance(raw_step, BatchStep) else raw_step
-            if not isinstance(step, dict):
-                results.append(
-                    {
-                        "step": idx,
-                        "tool": None,
-                        "ok": False,
-                        "code": "invalid_args",
-                        "message": "Each step must be an object with 'tool' and optional 'args'.",
-                    }
-                )
-                all_ok = False
+        for idx, (tool, args) in enumerate(parsed):
+            entry, ok, inferred_win = self._run_one_step(idx, tool, args, inferred_win)
+            results.append(entry)
+            if not ok:
                 stopped_at = idx
                 break
-
-            tool_name = step.get("tool")
-            raw_args = step.get("args")
-            if raw_args is not None and not isinstance(raw_args, dict):
-                results.append(
-                    {
-                        "step": idx,
-                        "tool": tool_name,
-                        "ok": False,
-                        "code": "invalid_args",
-                        "message": "step['args'] must be a JSON object.",
-                    }
-                )
-                all_ok = False
-                stopped_at = idx
-                break
-
-            args = dict(raw_args or {})
-            args.pop("capture_after", None)
-            has_explicit_target = any(
-                args.get(k) is not None
-                for k in ("window_id", "app", "element", "from_element", "to_element", "snapshot_id")
-            )
-            if inferred_win is not None and not has_explicit_target and tool_name != "launch_app":
-                args["window_id"] = inferred_win
-            elif inferred_win is None:
-                if args.get("window_id"):
-                    inferred_win = args["window_id"]
-                elif isinstance(args.get("element"), str):
-                    inferred_win = self._window_id_from_element(args["element"], None)
-                elif isinstance(args.get("from_element"), str) or isinstance(args.get("to_element"), str):
-                    inferred_win = self._window_id_from_element(
-                        args.get("from_element") or args.get("to_element"), None
-                    )
-                elif args.get("coordinate_space") == "image" or args.get("snapshot_id"):
-                    inferred_win = self._window_id_from_element(None, None, "image", args.get("snapshot_id"))
-
-            if tool_name == "wait_for":
-                try:
-                    res = self.wait_for(**args)
-                except TypeError as exc:
-                    res = ActionResult(
-                        ok=False,
-                        action="wait_for",
-                        code="invalid_args",
-                        effect="suspected_noop",
-                        message=str(exc),
-                    )
-                if res.ok and inferred_win is None and isinstance(res.details.get("window"), dict):
-                    inferred_win = res.details["window"].get("window_id")
-                results.append({"step": idx, "tool": tool_name, **res.model_dump(exclude_none=True)})
-                if not res.ok:
-                    all_ok = False
-                    stopped_at = idx
-                    break
-                continue
-
-            handler = dispatch.get(str(tool_name))
-            if handler is None:
-                results.append(
-                    {
-                        "step": idx,
-                        "tool": tool_name,
-                        "ok": False,
-                        "code": "invalid_args",
-                        "message": f"Unsupported batch step tool '{tool_name}'.",
-                    }
-                )
-                all_ok = False
-                stopped_at = idx
-                break
-
-            self._tls.last_window_id = None
-            try:
-                res, _ = handler(**args)
-            except TypeError as exc:
-                res = ActionResult(
-                    ok=False,
-                    action=str(tool_name),
-                    code="invalid_args",
-                    effect="suspected_noop",
-                    message=str(exc),
-                )
-
-            if res.ok and tool_name == "launch_app" and isinstance(res.details.get("window"), dict):
-                inferred_win = res.details["window"].get("window_id") or inferred_win
-            elif res.ok and inferred_win is None:
-                last_wid = getattr(self._tls, "last_window_id", None)
-                if last_wid:
-                    inferred_win = last_wid
-
-            if res.ok:
-                step_entry: dict[str, Any] = {
-                    "step": idx,
-                    "tool": tool_name,
-                    "ok": True,
-                    "effect": res.effect,
-                    "verified": res.verified,
-                    "message": res.message,
-                }
-                if res.details:
-                    step_entry["details"] = res.details
-                results.append(step_entry)
-            else:
-                results.append({"step": idx, "tool": tool_name, **res.model_dump(exclude_none=True)})
-                all_ok = False
-                stopped_at = idx
-                break
-
-        final_cap: CaptureResult | None = None
-        if observe_after and inferred_win is not None:
-            final_cap = self.capture(window_id=inferred_win, mode=capture_mode, query=query)
 
         summary: dict[str, Any] = {
-            "ok": all_ok,
+            "ok": stopped_at is None,
             "completed_steps": len(results),
             "total_steps": len(steps),
             "stopped_at": stopped_at,
             "results": results,
         }
-        if final_cap is not None:
-            summary["observation"] = _format_capture_payload(final_cap)
+        return self._finish_batch(summary, inferred_win, observe_after, capture_mode, query)
 
-        content: list[TextContent | ImageContent] = []
-        _append_capture_image(content, final_cap, summary.get("observation") if final_cap is not None else None)
-        content.insert(0, _json_text(summary))
-        return CallToolResult(content=content, isError=False)
+    @staticmethod
+    def _write_ledger(path: Path, ledger: dict[str, Any]) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(ledger), encoding="utf-8")
+        os.replace(tmp, path)  # atomic: a crash never leaves a half-written ledger
+
+    def run_plan(
+        self,
+        plan_file: str,
+        ledger_file: str | None,
+        window_id: str | None = None,
+        observe_after: bool = True,
+        capture_mode: CaptureMode = "ax",
+        query: str | None = None,
+        checkpoint_every: int = 4,
+        resolve_pending: str | None = None,
+    ) -> CallToolResult:
+        """Run a long JSON plan (array of steps) in checkpointed chunks, recording progress in a ledger.
+
+        Each call runs up to checkpoint_every * 15 steps, then returns an observation; call again with the
+        same files to continue. A step that was started but never confirmed (crash/cancel) is never
+        replayed automatically: resolve_pending='landed' or 'none' decides after inspecting the app.
+        """
+
+        def _reply(payload: dict[str, Any]) -> CallToolResult:
+            return CallToolResult(content=[_json_text(_with_recovery(payload))], isError=False)
+
+        if not ledger_file:
+            return _reply({"ok": False, "code": "invalid_args", "message": "plan_file requires ledger_file."})
+        if not isinstance(checkpoint_every, int) or isinstance(checkpoint_every, bool) or not 1 <= checkpoint_every <= 20:
+            return _reply({"ok": False, "code": "invalid_args", "message": "checkpoint_every must be 1..20."})
+        plan_path, ledger_path = Path(plan_file), Path(ledger_file)
+        try:
+            raw = plan_path.read_bytes()
+            if len(raw) > 2_000_000:
+                return _reply({"ok": False, "code": "invalid_args", "message": "plan_file is larger than 2 MB."})
+            plan = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            return _reply({"ok": False, "code": "invalid_args", "message": f"Cannot read plan_file: {exc}"})
+        if not isinstance(plan, list) or not plan or len(plan) > MAX_PLAN_STEPS:
+            message = f"plan_file must be a JSON array of 1..{MAX_PLAN_STEPS} steps."
+            return _reply({"ok": False, "code": "invalid_args", "message": message})
+        sha = hashlib.sha256(raw).hexdigest()
+
+        try:
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else None
+        except (OSError, ValueError) as exc:
+            return _reply({"ok": False, "code": "invalid_args", "message": f"Cannot read ledger_file: {exc}"})
+        if ledger is None:
+            ledger = {"plan_sha256": sha, "next": 0, "pending": None, "window_id": window_id}
+        elif ledger.get("plan_sha256") != sha:
+            return _reply({"ok": False, "code": "ledger_mismatch", "message": "ledger_file belongs to a different plan."})
+
+        if ledger.get("pending") is not None:
+            pending = int(ledger["pending"])
+            if resolve_pending == "landed":
+                ledger["next"] = pending + 1
+            elif resolve_pending == "none":
+                ledger["next"] = pending
+            else:
+                return _reply(
+                    {
+                        "ok": False,
+                        "code": "plan_step_unconfirmed",
+                        "message": f"Step {pending} was started but its outcome was never recorded.",
+                        "pending_step": pending,
+                    }
+                )
+            ledger["pending"] = None
+
+        start = int(ledger.get("next", 0))
+        parsed, error = self._validate_steps(plan[start:], offset=start)
+        if error is not None:
+            message = f"Plan rejected before any input: step {error['step']}: {error['message']}"
+            return _reply({"ok": False, "code": "invalid_args", "message": message})
+
+        try:
+            self._write_ledger(ledger_path, ledger)
+        except OSError as exc:
+            return _reply({"ok": False, "code": "invalid_args", "message": f"Cannot write ledger_file: {exc}"})
+
+        inferred_win = window_id or ledger.get("window_id")
+        budget = checkpoint_every * MAX_BATCH_STEPS
+        ran = 0
+        failure: dict[str, Any] | None = None
+        for offset, (tool, args) in enumerate(parsed[:budget]):
+            idx = start + offset
+            ledger["pending"] = idx
+            self._write_ledger(ledger_path, ledger)
+            entry, ok, inferred_win = self._run_one_step(idx, tool, args, inferred_win)
+            ledger["pending"] = None
+            ledger["window_id"] = inferred_win
+            ran += 1
+            if not ok:
+                failure = entry
+                self._write_ledger(ledger_path, ledger)
+                break
+            ledger["next"] = idx + 1
+            self._write_ledger(ledger_path, ledger)
+
+        done = ledger["next"] >= len(plan)
+        summary: dict[str, Any] = {
+            "ok": failure is None,
+            "plan_steps": len(plan),
+            "ran_this_call": ran,
+            "next_step": ledger["next"],
+            "done": done,
+        }
+        if failure is not None:
+            summary["failed"] = failure
+            summary["message"] = "Stopped at a failed step; fix the cause, then call again to retry from next_step."
+        elif not done:
+            summary["message"] = (
+                "Checkpoint: check the observation, then call run_steps again with the same plan_file and ledger_file."
+            )
+        return self._finish_batch(summary, inferred_win, observe_after, capture_mode, query)
 
 
 def create_server(
@@ -1171,40 +1672,59 @@ def create_server(
     runtime = DesktopRuntime(backend=backend, safety=safety, store=store)
     mcp = MCPServer(
         name="system-operator",
-        version="1.0.0",
+        version="1.1.0",
         instructions=SERVER_INSTRUCTIONS,
     )
+
+    timings = _TimingLog()
+
+    def timed(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            t0 = time.monotonic()
+            result = fn(*args, **kwargs)
+            ok, code = _outcome(result)
+            timings.record(fn.__name__, kwargs.get("action"), ok, code, t0, time.monotonic())
+            return result
+
+        return wrapper
 
     read_only = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
     mutating = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 
     @mcp.tool(annotations=read_only)
+    @timed
     def health_check() -> dict[str, Any]:
-        """Verify desktop session readiness, UI Automation COM, display DPI, and safety limits."""
+        """Check desktop session, UI Automation, DPI and safety limits."""
         return runtime.health_check()
 
     @mcp.tool(annotations=read_only)
+    @timed
     def list_apps() -> dict[str, Any]:
-        """List running desktop applications with visible windows."""
+        """List running apps that have visible windows."""
         return runtime.list_apps()
 
     @mcp.tool(annotations=read_only)
+    @timed
     def list_windows(app: str | None = None, include_minimized: bool = False) -> dict[str, Any]:
-        """List open desktop windows with window_id, pid, bounds, elevation, and foreground state."""
+        """List windows (window_id, app, title, bounds, foreground)."""
         return runtime.list_windows(app=app, include_minimized=include_minimized)
 
     @mcp.tool(annotations=read_only)
+    @timed
     def capture(
         app: str | None = None,
         window_id: str | None = None,
         mode: CaptureMode = "ax",
         query: str | None = None,
-        max_elements: int = 120,
+        max_elements: int = DEFAULT_MAX_ELEMENTS,
         max_depth: int = 18,
         since: str | None = None,
         region: list[int] | None = None,
+        include_offscreen: bool = False,
+        ocr: bool = False,
     ) -> CallToolResult:
-        """Capture accessibility tree ('ax'), tree+screenshot ('som'), or screenshot ('vision'). Optional region=[x,y,w,h] zooms a sub-area."""
+        """Read a window. mode: ax=element list, som=list+screenshot, vision=screenshot. query filters elements (a matching group also lists its children); since='latest' returns only changes; region=[x,y,w,h] zooms (som/vision); ocr=True adds text lines read from pixels (image coords) without sending the image."""
         return _capture_to_tool_result(
             runtime.capture(
                 app=app,
@@ -1215,273 +1735,101 @@ def create_server(
                 max_depth=max_depth,
                 since=since,
                 region=region,
-            )
+                include_offscreen=include_offscreen,
+                ocr=ocr,
+            ),
+            runtime.sent_windows,
         )
 
     @mcp.tool(annotations=mutating)
-    def hover(
+    @timed
+    def act(
+        action: ActAction,
         element: str | None = None,
+        name: str | None = None,
+        automation_id: str | None = None,
+        role: str | None = None,
+        window_id: str | None = None,
+        app: str | None = None,
         coordinate: list[int] | None = None,
-        coordinate_space: CoordinateSpace = "screen",
+        coordinate_space: CoordinateSpace | None = None,
         snapshot_id: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        delivery_mode: DeliveryMode = "foreground",
-        bring_to_front: bool = True,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "som",
-    ) -> CallToolResult:
-        """Move pointer over an element handle, name/automation_id, or coordinate (screen or image space)."""
-        res, fu = runtime.hover(
-            element=element,
-            coordinate=coordinate,
-            coordinate_space=coordinate_space,
-            snapshot_id=snapshot_id,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def click(
-        element: str | None = None,
-        coordinate: list[int] | None = None,
-        coordinate_space: CoordinateSpace = "screen",
-        snapshot_id: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        button: MouseButton = "left",
-        clicks: int = 1,
-        delivery_mode: DeliveryMode = "background",
-        bring_to_front: bool = False,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
-    ) -> CallToolResult:
-        """Click an element handle ('s1:4'), name/automation_id inside window/app, or coordinate [x, y]. Defaults to background."""
-        res, fu = runtime.click(
-            element=element,
-            coordinate=coordinate,
-            coordinate_space=coordinate_space,
-            snapshot_id=snapshot_id,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            button=button,
-            clicks=clicks,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def set_value(
-        value: str,
-        element: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        delivery_mode: DeliveryMode = "background",
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
-    ) -> CallToolResult:
-        """Set a control value directly in background via UIA ValuePattern / Win32 WM_SETTEXT with read-back."""
-        res, fu = runtime.set_value(
-            value=value,
-            element=element,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            delivery_mode=delivery_mode,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def type_text(
-        text: str,
-        element: str | None = None,
-        coordinate: list[int] | None = None,
-        coordinate_space: CoordinateSpace = "screen",
-        snapshot_id: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        clear_first: bool = False,
-        press_enter: bool = False,
-        delivery_mode: DeliveryMode = "background",
-        bring_to_front: bool = False,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
-    ) -> CallToolResult:
-        """Type text into an element handle, name/automation_id, or target window."""
-        res, fu = runtime.type_text(
-            text=text,
-            element=element,
-            coordinate=coordinate,
-            coordinate_space=coordinate_space,
-            snapshot_id=snapshot_id,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            clear_first=clear_first,
-            press_enter=press_enter,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def press_key(
-        keys: str,
-        element: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        delivery_mode: DeliveryMode | None = None,
-        bring_to_front: bool = False,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
-    ) -> CallToolResult:
-        """Press a key or chord (e.g. 'ctrl+s', 'enter', 'escape'). Tries background then foreground unless delivery_mode is pinned."""
-        res, fu = runtime.press_key(
-            keys=keys,
-            element=element,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def scroll(
-        direction: ScrollDirection = "down",
-        amount: int = 3,
-        element: str | None = None,
-        coordinate: list[int] | None = None,
-        coordinate_space: CoordinateSpace = "screen",
-        snapshot_id: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        name: str | None = None,
-        automation_id: str | None = None,
-        role: str | None = None,
-        delivery_mode: DeliveryMode = "background",
-        bring_to_front: bool = False,
+        text: str | None = None,
+        keys: str | None = None,
+        clear_first: bool | None = None,
+        press_enter: bool | None = None,
+        button: MouseButton | None = None,
+        clicks: int | None = None,
+        direction: ScrollDirection | None = None,
+        amount: int | None = None,
         until_text: str | None = None,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
-    ) -> CallToolResult:
-        """Scroll a container or coordinates, optionally stopping early once until_text appears or scroll boundary is hit."""
-        res, fu = runtime.scroll(
-            direction=direction,
-            amount=amount,
-            element=element,
-            coordinate=coordinate,
-            coordinate_space=coordinate_space,
-            snapshot_id=snapshot_id,
-            window_id=window_id,
-            app=app,
-            name=name,
-            automation_id=automation_id,
-            role=role,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            until_text=until_text,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
-        )
-        return _action_to_tool_result(res, fu)
-
-    @mcp.tool(annotations=mutating)
-    def drag(
-        from_element: str | None = None,
         to_element: str | None = None,
-        from_coordinate: list[int] | None = None,
         to_coordinate: list[int] | None = None,
-        coordinate_space: CoordinateSpace = "screen",
-        snapshot_id: str | None = None,
-        window_id: str | None = None,
-        app: str | None = None,
-        delivery_mode: DeliveryMode = "foreground",
-        bring_to_front: bool = False,
-        capture_after: bool = False,
-        capture_mode: CaptureMode = "ax",
+        delivery_mode: DeliveryMode | None = None,
+        bring_to_front: bool | None = None,
+        capture_after: bool | None = None,
+        capture_mode: CaptureMode | None = None,
+        settle_ms: int | None = None,
     ) -> CallToolResult:
-        """Drag from one element/coordinate to another (screen or image space)."""
-        res, fu = runtime.drag(
-            from_element=from_element,
-            to_element=to_element,
-            from_coordinate=from_coordinate,
-            to_coordinate=to_coordinate,
-            coordinate_space=coordinate_space,
-            snapshot_id=snapshot_id,
-            window_id=window_id,
-            app=app,
-            delivery_mode=delivery_mode,
-            bring_to_front=bring_to_front,
-            capture_after=capture_after,
-            capture_mode=capture_mode,
+        """Do one UI action on a target: element handle ('s1:4'), or name/automation_id/role (+window_id/app), or coordinate [x,y] (coordinate_space='image' = pixels of the last som/vision capture).
+        Actions: click(button, clicks) | type_text(text, clear_first, press_enter) | press_key(keys, e.g. 'ctrl+s') | set_value(text) | scroll(direction, amount, until_text) | drag(element/coordinate -> to_element/to_coordinate) | hover | file_dialog(text=full path; fills an open Open/Save picker of window_id/app).
+        Returns the result plus capture_after: only the elements that changed (unchanged handles stay valid). Omitted args use each action's defaults (background delivery first)."""
+        res, fu = runtime.act(
+            action,
+            {
+                "element": element,
+                "name": name,
+                "automation_id": automation_id,
+                "role": role,
+                "window_id": window_id,
+                "app": app,
+                "coordinate": coordinate,
+                "coordinate_space": coordinate_space,
+                "snapshot_id": snapshot_id,
+                "text": text,
+                "keys": keys,
+                "clear_first": clear_first,
+                "press_enter": press_enter,
+                "button": button,
+                "clicks": clicks,
+                "direction": direction,
+                "amount": amount,
+                "until_text": until_text,
+                "to_element": to_element,
+                "to_coordinate": to_coordinate,
+                "delivery_mode": delivery_mode,
+                "bring_to_front": bring_to_front,
+                "capture_after": capture_after,
+                "capture_mode": capture_mode,
+                "settle_ms": settle_ms,
+            },
         )
-        return _action_to_tool_result(res, fu)
+        return _action_to_tool_result(res, fu, runtime.sent_windows)
 
     @mcp.tool(annotations=mutating)
+    @timed
     def focus_window(
         app: str | None = None,
         window_id: str | None = None,
         raise_window: bool = False,
     ) -> dict[str, Any]:
-        """Resolve a window target; only raises it to foreground if raise_window=True."""
+        """Resolve a window; raise_window=True brings it to the foreground."""
         return runtime.focus_window(app=app, window_id=window_id, raise_window=raise_window).model_dump(
             exclude_none=True
         )
 
     @mcp.tool(annotations=mutating)
+    @timed
     def launch_app(
         program: str,
         args: list[str] | None = None,
         app_hint: str | None = None,
         wait_ms: int = 5000,
         keep_background: bool = True,
-        capture_after: bool = False,
+        capture_after: bool | None = None,
         capture_mode: CaptureMode = "ax",
     ) -> CallToolResult:
-        """Launch a native app, keep focus in background by default, and optionally capture immediately."""
+        """Launch an app (stays in background) and return its window plus an element capture."""
         res, fu = runtime.launch_app(
             program=program,
             args=args,
@@ -1491,44 +1839,61 @@ def create_server(
             capture_after=capture_after,
             capture_mode=capture_mode,
         )
-        return _action_to_tool_result(res, fu)
+        return _action_to_tool_result(res, fu, runtime.sent_windows)
 
     @mcp.tool(annotations=read_only)
+    @timed
     def wait_for(
         window_id: str | None = None,
         app: str | None = None,
         text: str | None = None,
         text_gone: str | None = None,
         visual_change: bool = False,
+        tree_change: bool = False,
+        abort_on: str | None = None,
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
-    ) -> dict[str, Any]:
-        """Wait up to 300s until a window/text appears (text), disappears (text_gone), or pixels change (visual_change=True)."""
-        return runtime.wait_for(
+    ) -> CallToolResult:
+        """Wait (max 300s) until text appears, text_gone disappears, pixels change, or (tree_change=True) the element list changes. abort_on='Failed,Cancelled' stops early on failure labels. Returns capture_after with what changed."""
+        res, fu = runtime.wait_for(
             window_id=window_id,
             app=app,
             text=text,
             text_gone=text_gone,
             visual_change=visual_change,
+            tree_change=tree_change,
+            abort_on=abort_on,
             timeout_ms=timeout_ms,
             poll_interval_ms=poll_interval_ms,
-        ).model_dump(exclude_none=True)
+        )
+        return _action_to_tool_result(res, fu, runtime.sent_windows)
 
     @mcp.tool(annotations=mutating)
+    @timed
     def run_steps(
-        steps: list[BatchStep],
+        steps: list[BatchStep] = [],  # noqa: B006 - plain array schema; empty only with plan_file
         observe_after: bool = True,
         window_id: str | None = None,
         capture_mode: CaptureMode = "ax",
         query: str | None = None,
+        plan_file: str | None = None,
+        ledger_file: str | None = None,
+        checkpoint_every: int = 4,
+        resolve_pending: Literal["landed", "none"] | None = None,
     ) -> CallToolResult:
-        """Execute launch_app + name/handle actions in one round-trip, stopping at first error, with optional filtered observation."""
+        """Run up to 15 steps in one call (all validated before any input), stopping at the first failure, then observe once.
+        Step: {"tool": <act action> | "launch_app" | "wait_for", "args": {...}}.
+        Long jobs: write the steps (JSON array) to plan_file and pass ledger_file; each call runs checkpoint_every*15 steps and resumes from the ledger."""
         return runtime.run_steps(
             steps=steps,
             observe_after=observe_after,
             window_id=window_id,
             capture_mode=capture_mode,
             query=query,
+            plan_file=plan_file,
+            ledger_file=ledger_file,
+            checkpoint_every=checkpoint_every,
+            resolve_pending=resolve_pending,
         )
 
     return mcp, runtime

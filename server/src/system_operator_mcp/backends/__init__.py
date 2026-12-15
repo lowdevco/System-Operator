@@ -75,6 +75,8 @@ class UnsupportedPlatformBackend(DesktopBackend):
         max_depth: int = 18,
         since: str | None = None,
         region: list[int] | None = None,
+        include_offscreen: bool = True,
+        ocr: bool = False,
     ) -> CaptureResult:
         return CaptureResult(
             ok=False,
@@ -204,6 +206,7 @@ class UnsupportedPlatformBackend(DesktopBackend):
         visual_change: bool = False,
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
+        abort_on: str | None = None,
     ) -> ActionResult:
         return self._err("wait_for")
 

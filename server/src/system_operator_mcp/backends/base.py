@@ -25,6 +25,18 @@ class DesktopBackend(ABC):
     def health_check(self) -> dict:
         """Return runtime readiness, desktop session status, and display info."""
 
+    def desktop_ready(self) -> tuple[bool, str]:
+        """Return (usable, detail) for the desktop that receives the user's input."""
+        return True, "Desktop check not implemented for this backend."
+
+    def list_popups(self, window_id: str) -> list[dict]:
+        """List visible popup/dialog surfaces owned by window_id (dicts with window_id, class_name, title)."""
+        return []
+
+    def control_state(self) -> str:
+        """Return the human control latch: 'running', 'paused' or 'stopped'."""
+        return "running"
+
     @abstractmethod
     def list_apps(self) -> list[AppInfo]:
         """List running desktop applications with visible windows."""
@@ -49,6 +61,8 @@ class DesktopBackend(ABC):
         max_depth: int = 18,
         since: str | None = None,
         region: list[int] | None = None,
+        include_offscreen: bool = True,
+        ocr: bool = False,
     ) -> CaptureResult:
         """Capture accessibility tree and/or screenshot for a window."""
 
@@ -183,5 +197,6 @@ class DesktopBackend(ABC):
         visual_change: bool = False,
         timeout_ms: int = 5000,
         poll_interval_ms: int = 500,
+        abort_on: str | None = None,
     ) -> ActionResult:
         """Wait until a window, accessibility text, or visual frame condition is met."""

@@ -7,6 +7,7 @@ import ctypes
 import ctypes.wintypes as wt
 import io
 import logging
+import os
 import time
 from typing import Iterable
 
@@ -14,6 +15,7 @@ import psutil
 import win32api
 import win32con
 import win32gui
+import win32clipboard
 import win32process
 import win32ui
 from PIL import Image, ImageChops, ImageGrab
@@ -299,6 +301,45 @@ def is_interactive_desktop() -> tuple[bool, str]:
     except Exception as exc:
         return False, f"Desktop check failed: {exc}"
     return True, "Interactive desktop"
+
+
+user32.OpenInputDesktop.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+user32.OpenInputDesktop.restype = wt.HANDLE
+user32.CloseDesktop.argtypes = (wt.HANDLE,)
+user32.CloseDesktop.restype = wt.BOOL
+
+
+def _desktop_name(h_desk: int) -> str | None:
+    buf = ctypes.create_unicode_buffer(256)
+    needed = wt.DWORD()
+    if user32.GetUserObjectInformationW(h_desk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):  # UOI_NAME
+        return buf.value
+    return None
+
+
+def input_desktop_status() -> tuple[bool, str]:
+    """Return (usable, detail): is the desktop receiving the user's input the one this process runs on?
+
+    Fails when the screen is locked, a UAC/secure prompt is up, or the server was started on a
+    hidden desktop (e.g. an isolated agent terminal), where input and UIA silently go nowhere.
+    """
+    try:
+        own = _desktop_name(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()))
+        h_input = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if not h_input:
+            return False, "The input desktop is not accessible (screen locked or a secure UAC/credential prompt is up)."
+        try:
+            current = _desktop_name(h_input)
+        finally:
+            user32.CloseDesktop(h_input)
+    except Exception as exc:  # pragma: no cover - defensive
+        return True, f"Desktop check unavailable: {exc}"
+    if own and current and own.lower() != current.lower():
+        return False, (
+            f"This server runs on desktop '{own}' but the user's input desktop is '{current}'. "
+            "Start the MCP client on the normal desktop (not an isolated/background terminal)."
+        )
+    return True, f"Input desktop '{current or own}'"
 
 
 def get_display_inventory() -> list[dict]:
@@ -607,8 +648,12 @@ def capture_window_png(
     hwnd: int,
     region: list[int] | None = None,
     max_width: int = 1280,
+    image_format: str = "jpeg",
 ) -> tuple[str, list[int], list[int], str] | None:
-    """Capture window pixels (optionally cropped to screen region [x,y,w,h]) via PrintWindow with screen-crop fallback."""
+    """Capture window pixels (optionally cropped to screen region [x,y,w,h]) via PrintWindow with screen-crop fallback.
+
+    image_format: "jpeg" for model-facing screenshots (small), "png" for lossless pixel-diff comparisons.
+    """
     if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
         return None
     try:
@@ -722,7 +767,10 @@ def capture_window_png(
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    if image_format == "png":
+        img.save(buf, format="PNG", compress_level=1)
+    else:
+        img.convert("RGB").save(buf, format="JPEG", quality=75)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return b64, [img.width, img.height], capture_bounds, source
 
@@ -850,8 +898,36 @@ def post_win32_hover(hwnd: int, screen_x: int, screen_y: int) -> bool:
         return False
 
 
+# Put the user's pointer back after foreground mouse input (hover never parks).
+PARK_CURSOR = os.environ.get("SYSTEM_OPERATOR_PARK_CURSOR", "1").strip() != "0"
+
+
+def _cursor_pos() -> tuple[int, int] | None:
+    try:
+        return tuple(win32api.GetCursorPos())  # type: ignore[return-value]
+    except Exception:
+        return None
+
+
+def _park_cursor(saved: tuple[int, int] | None) -> None:
+    if PARK_CURSOR and saved is not None:
+        time.sleep(0.03)  # let the target read the click before the pointer leaves
+        try:
+            win32api.SetCursorPos(saved)
+        except Exception:
+            pass
+
+
 def send_mouse_click(x: int, y: int, button: str = "left", clicks: int = 1) -> bool:
-    """Click at physical screen coordinates via SendInput."""
+    """Click at physical screen coordinates via SendInput, then return the pointer."""
+    saved = _cursor_pos()
+    try:
+        return _send_mouse_click(x, y, button, clicks)
+    finally:
+        _park_cursor(saved)
+
+
+def _send_mouse_click(x: int, y: int, button: str = "left", clicks: int = 1) -> bool:
     nx, ny = _normalize_abs_coords(x, y)
     btn_flags = {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -892,9 +968,17 @@ def send_mouse_click(x: int, y: int, button: str = "left", clicks: int = 1) -> b
 
 
 def send_mouse_scroll(x: int, y: int, direction: str, amount: int) -> bool:
-    """Send physical scroll wheel ticks at (x, y) via SendInput."""
+    """Send physical scroll wheel ticks at (x, y) via SendInput, then return the pointer."""
     if direction not in ("up", "down", "left", "right"):
         return False
+    saved = _cursor_pos()
+    try:
+        return _send_mouse_scroll(x, y, direction, amount)
+    finally:
+        _park_cursor(saved)
+
+
+def _send_mouse_scroll(x: int, y: int, direction: str, amount: int) -> bool:
     nx, ny = _normalize_abs_coords(x, y)
     delta_unit = 120 * max(1, amount)
     if direction in ("up", "down"):
@@ -927,7 +1011,15 @@ def send_mouse_scroll(x: int, y: int, direction: str, amount: int) -> bool:
 
 
 def send_mouse_drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> bool:
-    """Perform smooth left-button drag from (x1, y1) to (x2, y2)."""
+    """Perform smooth left-button drag from (x1, y1) to (x2, y2), then return the pointer."""
+    saved = _cursor_pos()
+    try:
+        return _send_mouse_drag(x1, y1, x2, y2, steps)
+    finally:
+        _park_cursor(saved)
+
+
+def _send_mouse_drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> bool:
     nx1, ny1 = _normalize_abs_coords(x1, y1)
     move_start = INPUT(
         type=INPUT_MOUSE,
@@ -1014,6 +1106,60 @@ def send_unicode_text(text: str) -> bool:
             return False
         time.sleep(0.005)
     return True
+
+
+_TEXT_CLIP_FORMATS = {1, 7, 13, 16}  # CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT, CF_LOCALE
+
+
+def _open_clipboard(retries: int = 10) -> bool:
+    for _ in range(retries):
+        try:
+            win32clipboard.OpenClipboard()
+            return True
+        except Exception:
+            time.sleep(0.02)
+    return False
+
+
+def paste_text(text: str) -> bool | None:
+    """Paste text via the clipboard (Ctrl+V), restoring the user's previous text clipboard.
+
+    Returns None without touching anything when the clipboard holds non-text data (images,
+    files, rich formats) that cannot be restored faithfully; the caller should type instead.
+    The pasted text is excluded from Windows clipboard history and cloud sync.
+    """
+    if not _open_clipboard():
+        return None
+    try:
+        formats: set[int] = set()
+        fmt = 0
+        while True:
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+            if not fmt:
+                break
+            formats.add(fmt)
+        if formats - _TEXT_CLIP_FORMATS:
+            return None
+        previous = win32clipboard.GetClipboardData(13) if 13 in formats else None
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(13, text)
+        for name in ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+            try:
+                win32clipboard.SetClipboardData(win32clipboard.RegisterClipboardFormat(name), b"\x00\x00\x00\x00")
+            except Exception:
+                pass
+    finally:
+        win32clipboard.CloseClipboard()
+    ok, _ = send_key_chord("ctrl+v")
+    time.sleep(0.15)  # the target reads the clipboard asynchronously
+    if _open_clipboard():
+        try:
+            win32clipboard.EmptyClipboard()
+            if previous is not None:
+                win32clipboard.SetClipboardData(13, previous)
+        finally:
+            win32clipboard.CloseClipboard()
+    return ok
 
 
 def _split_chord_tokens(normalized_keys: str) -> list[str]:
@@ -1109,6 +1255,26 @@ def send_key_chord(normalized_keys: str) -> tuple[bool, str | None]:
 
     ok = _send_inputs(events) == len(events)
     return ok, None if ok else "SendInput rejected key chord (check UIPI / desktop lock)."
+
+
+def is_button_hwnd(hwnd: int) -> bool:
+    """True for native push-button windows (Win32 'Button', WinForms '...BUTTON...')."""
+    try:
+        return "button" in (win32gui.GetClassName(hwnd) or "").lower()
+    except Exception:
+        return False
+
+
+def post_button_click(hwnd: int) -> bool:
+    """Post BM_CLICK to a native button: asynchronous and independent of mouse capture.
+
+    Raw posted WM_LBUTTONDOWN/UP pairs lose clicks when capture changes (measured 18/25 vs 25/25).
+    """
+    try:
+        win32gui.PostMessage(hwnd, win32con.BM_CLICK, 0, 0)
+        return True
+    except Exception:
+        return False
 
 
 def post_win32_click(hwnd: int, screen_x: int, screen_y: int) -> bool:

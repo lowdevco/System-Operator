@@ -112,7 +112,8 @@ class CaptureResult(BaseModel):
     removed_refs: list[str] = Field(default_factory=list)
     popups: list[dict[str, Any]] = Field(default_factory=list)
     image_base64: str | None = Field(default=None, exclude=True)
-    image_mime_type: str = "image/png"
+    image_mime_type: str = "image/jpeg"
+    ocr_lines: list[str] = Field(default_factory=list)
     capture_source: str | None = None
     window_bounds: list[int] | None = None
     capture_bounds: list[int] | None = None
@@ -128,12 +129,12 @@ class BatchStep(BaseModel):
 
     tool: str = Field(
         description=(
-            "Action tool name: launch_app, hover, click, set_value, type_text, press_key, scroll, drag, or wait_for."
+            "click, type_text, press_key, set_value, scroll, drag, hover, launch_app, or wait_for."
         )
     )
     args: dict[str, Any] = Field(
         default_factory=dict,
-        description="Keyword arguments dictionary for the selected tool.",
+        description="Arguments, same as act()/launch_app()/wait_for().",
     )
 
 
