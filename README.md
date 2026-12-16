@@ -47,6 +47,15 @@ cd system-operator
 .\scripts\install-local.ps1 -Agent claude
 ```
 
+If PowerShell blocks running `.ps1` scripts on your machine, run with `-ExecutionPolicy Bypass`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1
+
+# Or with a target agent (antigravity | claude | gemini | codex | cursor | mcp-json)
+powershell -ExecutionPolicy Bypass -File .\scripts\install-local.ps1 -Agent claude
+```
+
 </details>
 
 <details>
