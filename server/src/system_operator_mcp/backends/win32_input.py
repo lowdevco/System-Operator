@@ -594,7 +594,7 @@ def find_owned_popups(target_hwnd: int, target_pid: int) -> list[dict]:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             cls = win32gui.GetClassName(hwnd) or ""
             cls_l = cls.lower()
-            if cls_l in _POPUP_IGNORE_CLASSES or cls_l.startswith("systemoperatoroverlay"):
+            if cls_l in _POPUP_IGNORE_CLASSES or cls_l.startswith(("systemoperatoroverlay", "systemoperatorbar")):
                 return True
             style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
             exstyle = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
@@ -649,10 +649,10 @@ def capture_window_png(
     region: list[int] | None = None,
     max_width: int = 1280,
     image_format: str = "jpeg",
-) -> tuple[str, list[int], list[int], str] | None:
+) -> tuple[str | Image.Image, list[int], list[int], str] | None:
     """Capture window pixels (optionally cropped to screen region [x,y,w,h]) via PrintWindow with screen-crop fallback.
 
-    image_format: "jpeg" for model-facing screenshots (small), "png" for lossless pixel-diff comparisons.
+    image_format: "jpeg" for model-facing screenshots (small), "png" for lossless output, "raw" for internal RGB comparisons.
     """
     if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
         return None
@@ -749,7 +749,9 @@ def capture_window_png(
     # 2. Screen-region fallback when foreground or PrintWindow failed
     if img is None:
         try:
-            img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            from .overlay import clean_screen_crop
+            with clean_screen_crop():
+                img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
             source = "screen_crop"
         except Exception:
             return None
@@ -766,6 +768,8 @@ def capture_window_png(
         new_h = max(1, int(round(img.height * scale)))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
+    if image_format == "raw":
+        return img.convert("RGB"), [img.width, img.height], capture_bounds, source
     buf = io.BytesIO()
     if image_format == "png":
         img.save(buf, format="PNG", compress_level=1)
@@ -776,17 +780,17 @@ def capture_window_png(
 
 
 def images_differ(
-    b64_a: str | None,
-    b64_b: str | None,
+    b64_a: str | Image.Image | None,
+    b64_b: str | Image.Image | None,
     min_changed_pixels: int = 24,
     channel_noise: int = 4,
 ) -> bool | None:
-    """Return True if two base64 PNGs differ visually beyond minor caret/render noise, None if incomparable."""
+    """Return True if two RGB frames or base64 PNGs differ visually beyond minor caret/render noise, None if incomparable."""
     if not b64_a or not b64_b:
         return None
     try:
-        im_a = Image.open(io.BytesIO(base64.b64decode(b64_a))).convert("RGB")
-        im_b = Image.open(io.BytesIO(base64.b64decode(b64_b))).convert("RGB")
+        im_a = b64_a if isinstance(b64_a, Image.Image) else Image.open(io.BytesIO(base64.b64decode(b64_a))).convert("RGB")
+        im_b = b64_b if isinstance(b64_b, Image.Image) else Image.open(io.BytesIO(base64.b64decode(b64_b))).convert("RGB")
         if im_a.size != im_b.size:
             return True
         diff = ImageChops.difference(im_a, im_b)

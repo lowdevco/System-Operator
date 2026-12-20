@@ -20,7 +20,7 @@ Messaging apps, launchers, libraries, and settings panels transform typed querie
 - **Contact & Account Aliases:** Entering a raw phone number, handle, or email address often displays a saved contact display name instead of echoing your digits/email. After typing into search:
   - In Electron/WebView2/CEF apps (WhatsApp, Steam, Discord), `set_value` may fail with `verification_failed` on controlled inputs or report `confirmed` read-back without firing JS `input`/`keyup` search handlers—use `act(action="type_text", ..., clear_first=True, delivery_mode="foreground")` when live search/buttons fail to update.
   - Do **not** press `Enter` blindly unless the UX guarantees selecting the right item.
-  - Capture the surfaced results (`capture(window_id=..., mode="ax")` or `mode="som"`), inspect matched items and subtitle/secondary text, and verify you have the intended candidate.
+  - Inspect the returned diff for matches and secondary text. If the results load later, use `wait_for(text=...)` before selecting a candidate.
   - After selecting an item, **confirm the opened pane header** before composing or sending a message.
 - **Ambiguity Stop Rule:** If zero matches appear (check spelling, clear search box first) or multiple distinct candidates match, capture and ask the user rather than guessing.
 

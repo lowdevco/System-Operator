@@ -2,7 +2,7 @@
 
 <img src="assets/logo.svg" alt="System Operator Logo" width="128" height="128" />
 
-# System Operator
+# System Operator 1.2.0
 
 **A universal plugin & MCP server to control your local system cleanly.**
 
@@ -14,7 +14,7 @@
 
 ---
 
-System Operator pairs hybrid task routing with a local Windows UI Automation MCP server — using shell/files and browser tools first, and stepping in with background-first desktop control (plus a pulsing Antigravity-blue overlay & cursor) only when a native app needs it. Works with **Antigravity, Claude Code, Gemini CLI, Cursor, Codex, Windsurf, Cline, VS Code**, or any MCP-compatible LLM.
+System Operator uses shell and file tools for local work, browser tools for web pages, and Windows UI Automation for native apps. Desktop actions default to background delivery where supported. Works with **Antigravity, Claude Code, Gemini CLI, Cursor, Codex, Windsurf, Cline, VS Code**, or any MCP-compatible LLM.
 
 ## Requirements
 
@@ -97,9 +97,31 @@ Add this to your client's MCP config (`claude_desktop_config.json`, `.mcp.json`,
 | **Inspect & Wait** | `health_check`, `list_apps`, `list_windows`, `capture` (`ax` \| `som` \| `vision`, `query` with section expansion, `region`, `ocr`, `popups`), `wait_for` (`text`, `text_gone`, `visual_change`, `tree_change`, `abort_on`), `focus_window`, `launch_app` |
 | **Interact** | `act` (`click`, `type_text`, `press_key`, `set_value`, `scroll` with `until_text`, `drag`, `hover`, `file_dialog`; returns a diff of what changed), `run_steps` (validated batches, or long `plan_file` runs with a resumable ledger) |
 
-**Human control:** while the agent acts, a control bar (Pause / Resume / Stop) appears at the top of the screen, and pressing **Esc** stops the agent. Both are excluded from screenshots, and only the person at the desk can resume. Refused actions return `paused_by_user` / `stopped_by_user`.
+### Faster desktop tasks in 1.2.0
 
-**Speed log:** every call's duration and the gap before it (model time) is written locally, without any screen text, to `%LOCALAPPDATA%\system-operator\timings.jsonl`. Summarize it with `python scripts/timings.py`.
+Use one `run_steps` call for a known sequence. This example assumes the target app has a Search field and a matching result. Replace the window ID and labels with values from your initial `capture`.
+
+```json
+{
+  "window_id": "0x1234",
+  "steps": [
+    {"tool": "set_value", "args": {"name": "Search", "text": "Quarterly report"}},
+    {"tool": "wait_for", "args": {"text": "Quarterly report.pdf", "timeout_ms": 5000}}
+  ],
+  "query": "Quarterly report.pdf"
+}
+```
+
+- A batch validates arguments up front and stops on failure. `completed_steps` counts successes, `attempted_steps` includes the failed step, and `stopped_at` is zero-based. Earlier changes remain in place.
+- Read the final observation before requesting another capture. Use `observe_after=false` to omit it. For individual actions, use `capture_after=false` or set `settle_ms` from 0 to 2000 for delayed updates.
+- Use `focus_window` to change the batch target. A `capture` step takes a local accessibility snapshot without returning an intermediate tree. For more than 15 steps, use a [resumable plan](skills/system-operator/references/long-tasks.md). The server checks the window every 15 steps or sooner when the safety limit requires it.
+- `file_dialog` requires a single picker owned by the requested window. It verifies the filename and leaves overwrite prompts for you.
+
+**Human control.** During desktop actions, a steady blue border marks the window. The pointer shows the target and the control bar moves away from clicks. Use Pause, Resume or Stop on the bar, or press physical **Esc** to stop further input. A separate thread handles Esc. Read-only captures do not activate the overlay. Windows capture exclusion is requested before the overlay is shown.
+
+**Upgrading.** Restart the desktop MCP server or reload your client after updating. Check `health_check` for version `1.2.0`.
+
+**Timing log.** The server records durations and gaps between calls without screen text in `%LOCALAPPDATA%\system-operator\timings.jsonl`. Gaps can include client processing, model time and idle time. Summarize the log with `python scripts/timings.py`.
 
 Optional environment variables:
 
@@ -119,7 +141,7 @@ Optional environment variables:
 python .\scripts\doctor.py
 
 uv sync --directory .\server --extra dev
-uv run --directory .\server pytest -v
+uv run --directory .\server --extra dev pytest -v
 ```
 
 ---

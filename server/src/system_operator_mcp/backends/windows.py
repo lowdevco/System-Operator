@@ -397,7 +397,7 @@ class WindowsBackend(DesktopBackend):
                 return None
             root_hwnd = _user32.GetAncestor(hwnd_pt, _GA_ROOT) or hwnd_pt
             win = self._inspect_hwnd(int(root_hwnd), check_elevation=True)
-            if win is not None and win.class_name.lower().startswith("systemoperatoroverlay"):
+            if win is not None and win.class_name.lower().startswith(("systemoperatoroverlay", "systemoperatorbar")):
                 return None
             return win
         except Exception:
@@ -699,6 +699,9 @@ class WindowsBackend(DesktopBackend):
             ):
                 return None
 
+        if text_only:
+            # No runtime ID or interaction metadata needed for wait predicates.
+            return ElementNode(ref=ref, index=index, name=name, role=role, bounds=bounds, value=text_value or value)
         runtime_id: tuple[int, ...] | None = None
         if cached:
             rt_pid = getattr(uia_mod, "UIA_RuntimeIdPropertyId", None)
@@ -909,6 +912,16 @@ class WindowsBackend(DesktopBackend):
         if not root:
             return None
 
+        # Native controls often have their own HWND. Never trust a recycled handle.
+        if target.hwnd and target.runtime_id is not None:
+            try:
+                child = target.hwnd
+                if child != hwnd and win32gui.IsChild(hwnd, child):
+                    candidate = client.ElementFromHandle(child)
+                    if tuple(candidate.GetRuntimeId()) == target.runtime_id:
+                        return candidate
+            except Exception:
+                pass  # Fall back to the normal window-scoped search.
         cache_req = self._cache_req()
         best_fallback: Any = None
         best_dist = 1_000_000_000
@@ -1063,7 +1076,7 @@ class WindowsBackend(DesktopBackend):
         scale_factor: list[float] | None = None
 
         ocr_lines: list[str] = []
-        image_format = "png" if ocr else "jpeg"  # OCR needs lossless pixels
+        image_format = "raw" if ocr and mode == "ax" else ("png" if ocr else "jpeg")  # OCR needs lossless pixels
         if (mode in ("som", "vision") or ocr) and not win.is_minimized:
             cap = capture_window_png(hwnd, region=region, image_format=image_format)
             if cap is not None:
@@ -1080,7 +1093,11 @@ class WindowsBackend(DesktopBackend):
                         f"Image scaled to {img_size[0]}x{img_size[1]} from bounds {capture_bounds[2]}x{capture_bounds[3]}; pass coordinate_space='image' with snapshot_id='{snapshot_id}' for exact auto-scaling."
                     )
                 if ocr:
-                    lines = read_text_lines(Image.open(io.BytesIO(base64.b64decode(image_b64))))
+                    if isinstance(image_b64, Image.Image):
+                        lines = read_text_lines(image_b64)
+                        image_b64 = None
+                    else:
+                        lines = read_text_lines(Image.open(io.BytesIO(base64.b64decode(image_b64))))
                     if lines is None:
                         warnings.append("OCR unavailable (Windows OCR language pack or winrt packages missing).")
                     else:
@@ -1112,8 +1129,6 @@ class WindowsBackend(DesktopBackend):
                 "If expected controls are missing or main-window clicks do nothing, capture that popup window_id first."
             )
 
-        self._show_overlay_target(hwnd)
-
         return CaptureResult(
             ok=True,
             snapshot_id=snapshot_id,
@@ -1127,7 +1142,7 @@ class WindowsBackend(DesktopBackend):
             removed_refs=removed_refs,
             popups=popups,
             image_base64=image_b64,
-            image_mime_type=f"image/{image_format}",
+            image_mime_type="image/png" if image_format == "raw" else f"image/{image_format}",
             ocr_lines=ocr_lines,
             capture_source=capture_source,
             window_bounds=win.bounds,
@@ -1382,6 +1397,7 @@ class WindowsBackend(DesktopBackend):
         else:
             prev_fg = None
 
+        self._overlay.clear_bar_for_point(hx, hy)
         pt_win = self._window_at_point(hx, hy)
         if pt_win is not None:
             uipi_pt = self._check_uipi(pt_win, "hover")
@@ -1654,6 +1670,7 @@ class WindowsBackend(DesktopBackend):
                     message=f"Could not bring window '{target_win.title}' to foreground for physical click.",
                 )
             cx, cy = self._live_element_center(live_el, target_el)
+            self._overlay.clear_bar_for_point(cx, cy)
             pt_win = self._window_at_point(cx, cy)
             if pt_win is not None:
                 uipi_pt = self._check_uipi(pt_win, "click")
@@ -1715,6 +1732,7 @@ class WindowsBackend(DesktopBackend):
                 )
             self._show_overlay_target(parse_hwnd(target_win.window_id))
 
+        self._overlay.clear_bar_for_point(x, y)
         pt_win = self._window_at_point(x, y)
         if pt_win is not None:
             uipi_pt = self._check_uipi(pt_win, "click")
@@ -1748,6 +1766,10 @@ class WindowsBackend(DesktopBackend):
         value: str,
         delivery_mode: DeliveryMode = "background",
     ) -> ActionResult:
+        return self._set_value(store, element, value, delivery_mode)
+
+    def _set_value(self, store: SnapshotStore, element: str, value: str, delivery_mode: DeliveryMode,
+                   live_el: Any = None) -> ActionResult:
         rec, target_el = store.resolve(element)
         win = rec.window
         uipi_err = self._check_uipi(win, "set_value")
@@ -1755,7 +1777,8 @@ class WindowsBackend(DesktopBackend):
             return uipi_err
 
         hwnd = parse_hwnd(win.window_id)
-        live_el = self._find_live_element(hwnd, target_el)
+        if live_el is None:
+            live_el = self._find_live_element(hwnd, target_el)
         if live_el is None:
             return ActionResult(
                 ok=False,
@@ -1971,6 +1994,7 @@ class WindowsBackend(DesktopBackend):
             if element is not None and not press_enter:
                 rec, target_el = store.resolve(element)
                 if "value" in target_el.patterns:
+                    live_check = None
                     can_set = clear_first
                     if not can_set:
                         live_check = self._find_live_element(parse_hwnd(rec.window.window_id), target_el)
@@ -1987,7 +2011,7 @@ class WindowsBackend(DesktopBackend):
                         live_val = self._read_element_state(live_check, uia_mod).get("value")
                         can_set = (live_val if live_val is not None else (target_el.value or "")) == ""
                     if can_set:
-                        res = self.set_value(store, element=element, value=text, delivery_mode="background")
+                        res = self._set_value(store, element, text, "background", live_check)
                         res.action = "type_text"
                         return res
             return ActionResult(
@@ -2087,6 +2111,7 @@ class WindowsBackend(DesktopBackend):
             click_xy = self._live_element_center(live_el, target_el)
 
         if click_xy is not None:
+            self._overlay.clear_bar_for_point(click_xy[0], click_xy[1])
             pt_win = self._window_at_point(click_xy[0], click_xy[1])
             if pt_win is not None:
                 uipi_pt = self._check_uipi(pt_win, "type_text")
@@ -2290,8 +2315,8 @@ class WindowsBackend(DesktopBackend):
         scrolls_done = 0
         found = False
         at_end = False
-        prev_cap = capture_window_png(hwnd, max_width=640, image_format="png")
-        prev_b64 = prev_cap[0] if prev_cap else None
+        prev_cap = capture_window_png(hwnd, max_width=640, image_format="raw")
+        previous_frame = prev_cap[0] if prev_cap else None
         stalled = 0
         occluded_screen_crop = False
 
@@ -2303,21 +2328,21 @@ class WindowsBackend(DesktopBackend):
             if self._uia_text_matches(hwnd, target_text) > 0:
                 found = True
                 break
-            cur_cap = capture_window_png(hwnd, max_width=640, image_format="png")
-            cur_b64 = cur_cap[0] if cur_cap else None
+            cur_cap = capture_window_png(hwnd, max_width=640, image_format="raw")
+            current_frame = cur_cap[0] if cur_cap else None
             cur_source = cur_cap[3] if cur_cap else None
             if delivery_mode == "background" and cur_source == "screen_crop" and win32gui.GetForegroundWindow() != hwnd:
                 # Occluded screen_crop reflects the covering window, not hwnd's scroll progress
                 occluded_screen_crop = True
                 stalled = 0
-            elif images_differ(prev_b64, cur_b64) is False:
+            elif images_differ(previous_frame, current_frame) is False:
                 stalled += 1
                 if stalled >= 2:
                     at_end = True
                     break
             else:
                 stalled = 0
-            prev_b64 = cur_b64
+            previous_frame = current_frame
 
         escalation = (
             EscalationHint(
@@ -2683,6 +2708,7 @@ class WindowsBackend(DesktopBackend):
             wx, wy, ww, wh = refreshed.bounds if refreshed is not None else target_win.bounds
             sx, sy = wx + ww // 2, wy + wh // 2
 
+        self._overlay.clear_bar_for_point(sx, sy)
         pt_win = self._window_at_point(sx, sy)
         if pt_win is not None:
             uipi_pt = self._check_uipi(pt_win, "scroll")
@@ -2864,6 +2890,7 @@ class WindowsBackend(DesktopBackend):
             x2, y2 = self._live_element_center(live_b, el_b)
 
         for pt_x, pt_y in ((x1, y1), (x2, y2)):
+            self._overlay.clear_bar_for_point(pt_x, pt_y)
             pt_win = self._window_at_point(pt_x, pt_y)
             if pt_win is not None:
                 uipi_pt = self._check_uipi(pt_win, "drag")
@@ -3183,16 +3210,21 @@ class WindowsBackend(DesktopBackend):
         interval_sec = max(0.15, min(poll_interval_ms, 5000) / 1000.0)
         q_lower = text.strip().lower() if text and text.strip() else None
         gone_lower = text_gone.strip().lower() if text_gone and text_gone.strip() else None
-        baseline_b64: str | None = None
+        baseline_frame = None
         visual_ok = False
         last_capture_source: str | None = None
 
         if visual_change:
             win0, _, _ = self.resolve_window(app=app, window_id=window_id, check_elevation=False)
             if win0 is not None and not win0.is_minimized:
-                cap0 = capture_window_png(parse_hwnd(win0.window_id), max_width=640, image_format="png")
+                try:
+                    self._safety.check_window_allowed(win0.app, win0.title)
+                except SafetyViolation as exc:
+                    return ActionResult(ok=False, action="wait_for", code=exc.code, message=exc.message,
+                                        effect="suspected_noop")
+                cap0 = capture_window_png(parse_hwnd(win0.window_id), max_width=640, image_format="raw")
                 if cap0 is not None:
-                    baseline_b64 = cap0[0]
+                    baseline_frame = cap0[0]
                     last_capture_source = cap0[3]
 
         while time.monotonic() < deadline:
@@ -3221,22 +3253,31 @@ class WindowsBackend(DesktopBackend):
 
                 hwnd = parse_hwnd(win.window_id)
 
-                # Failure labels win over success: check them first on every poll.
-                for label in abort_labels:
-                    rem_abort = deadline - time.monotonic()
-                    if rem_abort <= 0:
-                        break
-                    hit, _, _ = self._collect_uia_elements(
-                        hwnd=hwnd,
-                        snapshot_id="wait",
-                        query=label,
-                        max_elements=1,
-                        max_depth=32,
-                        timeout_sec=max(0.2, min(1.0, rem_abort)),
-                        text_only=True,
-                        exclude_offscreen=True,
+                # Share one bounded text scan across all predicates in this poll.
+                title = win.title.lower()
+                need_text = q_lower is not None and q_lower not in title
+                need_gone = gone_lower is not None and gone_lower not in title
+                labels = [label.lower() for label in abort_labels]
+                if need_text:
+                    labels.append(q_lower)
+                if need_gone:
+                    labels.append(gone_lower)
+                hits: set[str] = set()
+                truncated = False
+                if labels:
+                    single = len(labels) == 1
+                    nodes, _, truncated = self._collect_uia_elements(
+                        hwnd=hwnd, snapshot_id="wait", query=labels[0] if single else None,
+                        max_elements=1 if single else 1800, max_depth=32,
+                        timeout_sec=min(1.0, max(0, deadline - time.monotonic())),
+                        text_only=True, exclude_offscreen=True,
                     )
-                    if hit:
+                    for node in nodes:
+                        for label in labels:
+                            if single or label in node.name.lower() or label in (node.value or "").lower():
+                                hits.add(label)
+                for label in abort_labels:
+                    if label.lower() in hits or label.lower() in title:
                         return ActionResult(
                             ok=False,
                             action="wait_for",
@@ -3249,62 +3290,20 @@ class WindowsBackend(DesktopBackend):
 
                 if visual_change and not visual_ok:
                     if not win.is_minimized:
-                        cap_now = capture_window_png(hwnd, max_width=640, image_format="png")
+                        cap_now = capture_window_png(hwnd, max_width=640, image_format="raw")
                         if cap_now is not None:
-                            cur_b64 = cap_now[0]
+                            current_frame = cap_now[0]
                             last_capture_source = cap_now[3]
-                            if baseline_b64 is None:
-                                baseline_b64 = cur_b64
-                            elif images_differ(baseline_b64, cur_b64) is True:
+                            if baseline_frame is None:
+                                baseline_frame = current_frame
+                            elif images_differ(baseline_frame, current_frame) is True:
                                 visual_ok = True
 
-                try:
-                    real_title_l = (win32gui.GetWindowText(hwnd) or "").lower()
-                except Exception:
-                    real_title_l = win.title.lower()
-
-                gone_ok = True
-                if gone_lower is not None:
-                    if gone_lower in real_title_l:
-                        gone_ok = False
-                    else:
-                        rem_gone = deadline - time.monotonic()
-                        if rem_gone <= 0:
-                            break
-                        els_gone, _, gone_truncated = self._collect_uia_elements(
-                            hwnd=hwnd,
-                            snapshot_id="wait",
-                            query=text_gone,
-                            max_elements=1,
-                            max_depth=32,
-                            timeout_sec=max(0.2, min(1.0, rem_gone)),
-                            text_only=True,
-                            exclude_offscreen=True,
-                        )
-                        gone_ok = (not els_gone) and (not gone_truncated)
-
-                text_ok = True
-                matched_count = 0
-                if q_lower is not None:
-                    if q_lower in real_title_l:
-                        text_ok = True
-                        matched_count = 1
-                    else:
-                        rem_txt = deadline - time.monotonic()
-                        if rem_txt <= 0:
-                            break
-                        els, _, _ = self._collect_uia_elements(
-                            hwnd=hwnd,
-                            snapshot_id="wait",
-                            query=text,
-                            max_elements=1,
-                            max_depth=32,
-                            timeout_sec=max(0.2, min(1.0, rem_txt)),
-                            text_only=True,
-                            exclude_offscreen=True,
-                        )
-                        text_ok = bool(els)
-                        matched_count = len(els)
+                gone_ok = gone_lower is None or (need_gone and not truncated and gone_lower not in hits)
+                text_ok = not need_text or q_lower in hits
+                # abort_on is best-effort on partial scans (containers over the child cap); blocking
+                # success there would make text + abort_on time out on any long list.
+                matched_count = int(bool(q_lower and text_ok))
 
                 if (not visual_change or visual_ok) and gone_ok and text_ok:
                     details: dict[str, Any] = {"window": win.model_dump()}

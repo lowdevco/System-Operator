@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 
+from .. import __version__
 from ..models import (
     ActionResult,
     AppInfo,
@@ -218,3 +219,18 @@ def get_default_backend(safety: SafetyGuard | None = None) -> DesktopBackend:
 
         return WindowsBackend(safety=safety)
     return UnsupportedPlatformBackend()
+
+
+def health_report(backend: DesktopBackend, safety: SafetyGuard) -> dict:
+    """Shared diagnostics for the CLI and MCP without importing the server in doctor."""
+    info = backend.health_check()
+    info["version"] = __version__
+    info["safety"] = {
+        "allow_sensitive_apps": safety.config.allow_sensitive_apps,
+        "max_mutations_without_capture": safety.config.max_mutations_without_capture,
+        "max_total_actions": safety.config.max_total_actions,
+        "max_consecutive_noops": safety.config.max_consecutive_noops,
+        "total_actions": safety.total_actions,
+        "mutations_since_capture": safety.mutations_since_capture,
+    }
+    return info

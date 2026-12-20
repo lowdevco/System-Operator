@@ -3,7 +3,7 @@
   "name": "io.github.lowdevco/system-operator-mcp",
   "title": "System Operator",
   "description": "Local stdio MCP server for safe, background-first Windows desktop GUI automation with snapshot-bound handles and structured verification verdicts.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "repository": {
     "url": "https://github.com/lowdevco/system-operator",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "system-operator-mcp",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

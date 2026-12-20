@@ -1,6 +1,6 @@
 [project]
 name = "system-operator-mcp"
-version = "1.1.0"
+version = "1.2.0"
 description = "Local stdio MCP server for System Operator: safe, background-first desktop GUI automation with snapshot-bound handles and structured verification verdicts."
 readme = "README.md"
 authors = [{ name = "lowdevco" }]

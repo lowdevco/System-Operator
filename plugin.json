@@ -1,7 +1,7 @@
 {
   "name": "system-operator",
   "displayName": "System Operator",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Hybrid local automation for Antigravity: routes CLI and browser tasks first, then drives native desktop GUIs via background-first accessibility trees and verified escalation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

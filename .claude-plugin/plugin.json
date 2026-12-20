@@ -1,6 +1,6 @@
 {
   "name": "system-operator",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Hybrid local automation: routes CLI and browser tasks first, then drives native desktop GUIs via background-first accessibility trees and verified escalation.",
   "author": {
     "name": "lowdevco",

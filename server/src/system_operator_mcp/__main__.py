@@ -6,8 +6,6 @@ import argparse
 import json
 import sys
 
-from .server import DesktopRuntime, create_server
-
 
 def main(argv: list[str] | None = None) -> None:
     """Run the stdio MCP server or diagnostic subcommands."""
@@ -24,11 +22,19 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    if sys.platform == "win32" and not hasattr(sys, "coinit_flags"):
+        sys.coinit_flags = 0  # Initialize comtypes in the UI Automation multithreaded apartment.
+
     if args.command == "doctor":
-        runtime = DesktopRuntime()
-        report = runtime.health_check()
+        from .backends import get_default_backend, health_report
+        from .safety import SafetyGuard
+
+        safety = SafetyGuard()
+        report = health_report(get_default_backend(safety), safety)
         print(json.dumps(report, indent=2))
         raise SystemExit(0 if report.get("ok") else 1)
+
+    from .server import create_server
 
     mcp, _ = create_server()
     mcp.run(transport="stdio")

@@ -12,10 +12,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from .backends import get_default_backend
+from . import __version__
+from .backends import get_default_backend, health_report
 from .backends.base import DesktopBackend
 from .models import (
     ActionResult,
@@ -34,7 +37,9 @@ SERVER_INSTRUCTIONS = (
     "Native desktop GUI driver. Use shell/file tools for files and data, browser tools for web pages; "
     "use these only for native desktop apps. Loop: capture(app=..., mode='ax') -> act(...) or run_steps(...) "
     "-> read the returned capture_after diff (no separate capture needed). Use element handles like 's1:4' "
-    "or name=. Escalate to delivery_mode='foreground' or mode='som' pixels only when a result says so."
+    "or name=. Once you have seen the window, batch known steps (type_text, press_key, file_dialog) into one "
+    "run_steps instead of one call per turn. "
+    "Escalate to delivery_mode='foreground' or mode='som' pixels only when a result says so."
 )
 
 
@@ -62,6 +67,7 @@ RECOVERY: dict[str, tuple[str, str]] = {
     "aborted": ("agent", "the app showed a failure label; read capture_after and report or fix the cause."),
     "blocked_safety": ("agent", "this input is blocked by policy; choose a different action."),
     "blocked_sensitive_app": ("human", "sensitive window (passwords/UAC/security); ask the user to do it."),
+    "observation_required": ("agent", "capture the target window before continuing."),
     "budget_exceeded": ("human", "action budget used up; summarize progress and ask the user to continue."),
     "loop_detected": ("agent", "repeated no-op on the same target; escalate (foreground/pixels) or stop."),
     "paused_by_user": ("human", "the user paused control; wait and ask them to press Resume on the control bar."),
@@ -92,6 +98,8 @@ class _TimingLog:
 
     def __init__(self) -> None:
         self.enabled = os.environ.get("SYSTEM_OPERATOR_TIMINGS", "1").strip() != "0"
+        if "PYTEST_CURRENT_TEST" in os.environ and "SYSTEM_OPERATOR_TIMINGS_FILE" not in os.environ:
+            self.enabled = False
         default_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "system-operator"
         self.path = Path(os.environ.get("SYSTEM_OPERATOR_TIMINGS_FILE") or default_dir / "timings.jsonl")
         self.max_bytes = 1_000_000
@@ -133,13 +141,14 @@ def _outcome(result: Any) -> tuple[bool | None, str | None]:
             data = result
         else:
             return None, None
-        return data.get("ok"), data.get("code")
+        error = data.get("failed") or next((step for step in data.get("results", []) if not step.get("ok")), {})
+        return data.get("ok"), data.get("code") or error.get("code")
     except Exception:
         return None, None
 
 
 def _json_text(payload: Any) -> TextContent:
-    return TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))
+    return TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
 _SLIM_WINDOW_KEYS = ("window_id", "title", "is_foreground")
@@ -267,6 +276,13 @@ class _TransientStoreProxy:
         )
 
 
+@functools.lru_cache(maxsize=64)
+def _step_types(handler: Callable[..., Any]) -> dict[str, TypeAdapter]:
+    # Use the actual handler annotations, including Literal choices, without coercing JSON.
+    return {name: TypeAdapter(param.annotation)
+            for name, param in inspect.signature(handler, eval_str=True).parameters.items() if name != "self"}
+
+
 class DesktopRuntime:
     """Coordinates desktop backend, snapshot store, and safety guardrails."""
 
@@ -285,22 +301,13 @@ class DesktopRuntime:
             else:
                 self.safety = self.backend._safety
         self._tls = threading.local()
-        # Per-window capture options reused by post-action diffs so they compare like with like.
+        # Only explicit tree-change waits need the previous search scope.
         self._capture_opts: dict[str, dict[str, Any]] = {}
         # Window descriptions already sent to the model (for slim repeats).
         self.sent_windows: dict[str, dict[str, Any]] = {}
 
     def health_check(self) -> dict[str, Any]:
-        info = self.backend.health_check()
-        info["safety"] = {
-            "allow_sensitive_apps": self.safety.config.allow_sensitive_apps,
-            "max_mutations_without_capture": self.safety.config.max_mutations_without_capture,
-            "max_total_actions": self.safety.config.max_total_actions,
-            "max_consecutive_noops": self.safety.config.max_consecutive_noops,
-            "total_actions": self.safety.total_actions,
-            "mutations_since_capture": self.safety.mutations_since_capture,
-        }
-        return info
+        return health_report(self.backend, self.safety)
 
     def list_apps(self) -> dict[str, Any]:
         apps = self.backend.list_apps()
@@ -309,7 +316,7 @@ class DesktopRuntime:
         return {
             "ok": True,
             "count": len(apps),
-            "apps": [a.model_dump() for a in apps],
+            "apps": [a.model_dump(exclude_none=True) for a in apps],
         }
 
     def list_windows(
@@ -323,7 +330,7 @@ class DesktopRuntime:
         return {
             "ok": True,
             "count": len(wins),
-            "windows": [w.model_dump() for w in wins],
+            "windows": [w.model_dump(exclude_none=True) for w in wins],
         }
 
     def capture(
@@ -406,31 +413,20 @@ class DesktopRuntime:
                 precheck()
             self.safety.before_mutation(target_key)
             res = fn()
-        except SafetyViolation as exc:
-            res = ActionResult(
-                ok=False,
-                action=action_name,
-                code=exc.code,
-                effect="suspected_noop",
-                message=exc.message,
-            )
-        except SnapshotResolutionError as exc:
-            res = ActionResult(
-                ok=False,
-                action=action_name,
-                code=exc.code,
-                effect="suspected_noop",
-                message=exc.message,
-            )
-
-        self.safety.record_effect(target_key, res.effect)
+            if res.code not in ("blocked_sensitive_app", "blocked_safety", "uipi_denied", "invalid_args"):
+                self.safety.record_effect(target_key, res.effect)
+        except (SafetyViolation, SnapshotResolutionError) as exc:
+            res = self._fail(action_name, exc.code, exc.message)
 
         resolved_cap_win = capture_window_id() if callable(capture_window_id) else capture_window_id
         self._tls.last_window_id = resolved_cap_win
 
         follow_up: CaptureResult | None = None
         if res.ok and (capture_after or (capture_after is None and resolved_cap_win)):
-            follow_up = self._observe_after_action(resolved_cap_win, capture_mode)
+            settle = getattr(self._tls, "settle_sec", None)
+            if settle is None and res.verified and action_name in ("set_value", "type_text", "file_dialog"):
+                settle = 0.0  # backend already read back the result
+            follow_up = self._observe_after_action(resolved_cap_win, capture_mode, settle)
         return res, follow_up
 
     def _gate(self) -> None:
@@ -447,13 +443,12 @@ class DesktopRuntime:
     def _observe_after_action(
         self, window_id: str | None, mode: CaptureMode, settle_sec: float | None = None
     ) -> CaptureResult:
-        """Capture a diff of window_id after an action, reusing that window's last capture options."""
+        """Capture a diff of window_id after an action, without inheriting a previous search filter."""
         if settle_sec is None:
             settle_sec = getattr(self._tls, "settle_sec", None)
         # let async UI (UIA invoke, Electron re-render) catch up
         time.sleep(ACTION_SETTLE_SEC if settle_sec is None else settle_sec)
-        opts = self._capture_opts.get(window_id, {}) if window_id else {}
-        return self.capture(window_id=window_id, mode=mode, since="latest", **opts)
+        return self.capture(window_id=window_id, mode=mode, since="latest")
 
     def _window_id_from_element(
         self,
@@ -583,11 +578,9 @@ class DesktopRuntime:
             return cap
 
         rec = self.store.get_latest_for_window(wid)
-        if rec is None:
-            cap = _lookup_capture(None, 200)
-            matches = self._match_elements(cap.elements, name=name, automation_id=automation_id, role=role)
-        else:
-            matches = self._match_elements(rec.elements_list, name=name, automation_id=automation_id, role=role)
+        matches = self._match_elements(
+            rec.elements_list, name=name, automation_id=automation_id, role=role
+        ) if rec else []
 
         if not matches:
             q_val = automation_id or name
@@ -651,7 +644,7 @@ class DesktopRuntime:
                 bring_to_front=backend_bring_to_front,
             )
 
-        target_key = f"hover:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{delivery_mode}"
+        target_key = f"hover:{resolved_win_box[0] or app}:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{delivery_mode}"
         res, fu = self._run_mutation(
             "hover",
             target_key,
@@ -716,7 +709,7 @@ class DesktopRuntime:
                 bring_to_front=bring_to_front,
             )
 
-        target_key = f"click:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{button}:{clicks}:{delivery_mode}"
+        target_key = f"click:{resolved_win_box[0] or app}:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{button}:{clicks}:{delivery_mode}"
         return self._run_mutation(
             "click",
             target_key,
@@ -774,7 +767,7 @@ class DesktopRuntime:
                 delivery_mode=delivery_mode,
             )
 
-        target_key = f"set_value:{element or name or automation_id or app or resolved_win_box[0]}:{delivery_mode}"
+        target_key = f"set_value:{resolved_win_box[0] or app}:{element or name or automation_id or app or resolved_win_box[0]}:{delivery_mode}"
         return self._run_mutation(
             "set_value",
             target_key,
@@ -843,7 +836,7 @@ class DesktopRuntime:
                 bring_to_front=bring_to_front,
             )
 
-        target_key = f"type_text:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{delivery_mode}"
+        target_key = f"type_text:{resolved_win_box[0] or app}:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{delivery_mode}"
         return self._run_mutation(
             "type_text",
             target_key,
@@ -918,7 +911,7 @@ class DesktopRuntime:
             )
 
         mode_key = delivery_mode or "auto"
-        target_key = f"press_key:{keys.lower()}:{element or name or automation_id or app or resolved_win_box[0] or 'fg'}:{mode_key}"
+        target_key = f"press_key:{resolved_win_box[0] or app}:{keys.lower()}:{element or name or automation_id or app or resolved_win_box[0] or 'fg'}:{mode_key}"
         return self._run_mutation(
             "press_key",
             target_key,
@@ -987,7 +980,7 @@ class DesktopRuntime:
                 until_text=until_text,
             )
 
-        target_key = f"scroll:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{direction}:{delivery_mode}"
+        target_key = f"scroll:{resolved_win_box[0] or app}:{element or name or automation_id or coordinate or app or resolved_win_box[0] or 'fg'}:{direction}:{delivery_mode}"
         return self._run_mutation(
             "scroll",
             target_key,
@@ -1041,7 +1034,7 @@ class DesktopRuntime:
                 bring_to_front=bring_to_front,
             )
 
-        target_key = f"drag:{from_element or from_coordinate}->{to_element or to_coordinate}:{delivery_mode}"
+        target_key = f"drag:{resolved_win_box[0] or app}:{from_element or from_coordinate}->{to_element or to_coordinate}:{delivery_mode}"
         return self._run_mutation(
             "drag",
             target_key,
@@ -1071,8 +1064,9 @@ class DesktopRuntime:
                 effect="suspected_noop",
                 message=exc.message,
             )
-        if raise_window:
-            self.safety.record_effect(target_key, res.effect)
+        else:
+            if raise_window and res.code not in ("blocked_sensitive_app", "uipi_denied"):
+                self.safety.record_effect(target_key, res.effect)
         return res
 
     def launch_app(
@@ -1128,7 +1122,8 @@ class DesktopRuntime:
                 effect="suspected_noop",
                 message=exc.message,
             )
-        self.safety.record_effect(target_key, res.effect)
+        else:
+            self.safety.record_effect(target_key, res.effect)
         follow_up: CaptureResult | None = None
         if capture_after is not False and res.ok:
             win_info = res.details.get("window")
@@ -1251,26 +1246,30 @@ class DesktopRuntime:
             dlg = self._find_file_dialog(owner)
             if dlg is None:
                 return self._fail("file_dialog", "dialog_not_found", f"No open file picker is owned by window '{owner}'.")
-            field = None
-            for aid in ("1148", "1001"):  # Open dialog / Save dialog file-name edit
-                try:
-                    field, _ = self._resolve_element_ref(window_id=dlg, automation_id=aid, role="Edit")
-                    break
-                except SnapshotResolutionError:
-                    continue
-            if field is None:
-                try:
-                    field, _ = self._resolve_element_ref(window_id=dlg, name="File name", role="Edit")
-                except SnapshotResolutionError:
-                    return self._fail("file_dialog", "not_found", "The picker has no file-name field.", dialog=dlg)
+            # Resolve both controls from one fresh view, never a cached picker with a reused HWND.
+            view = self.backend.capture(store=_TransientStoreProxy(self.store), window_id=dlg, mode="ax", max_elements=300)
+            if not view.ok or not view.window or view.window.window_id != dlg:
+                return self._fail("file_dialog", view.code or "not_found", "Could not inspect the picker.")
+            edits = [e for e in view.elements if e.role == "Edit" and e.enabled and not e.offscreen]
+            fields = [e for e in edits if e.automation_id in ("1148", "1001")]
+            if not fields:
+                fields = [e for e in edits if e.name.strip().rstrip(":").lower() == "file name"]
+            buttons = [e for e in view.elements if e.automation_id == "1"
+                       and e.role in ("Button", "SplitButton") and not e.offscreen]
+            if len(fields) != 1 or len(buttons) != 1:
+                return self._fail("file_dialog", "not_found", "Cannot identify a unique filename and Open/Save button.")
+            field, ok_btn = fields[0].ref, buttons[0].ref
+            if self._find_file_dialog(owner, 0) != dlg:
+                return self._fail("file_dialog", "dialog_not_found", "Picker ownership changed.")
+            self._gate()
             sv = self.backend.set_value(store=self.store, element=field, value=text, delivery_mode="background")
+            if sv.ok and not sv.verified:
+                return self._fail("file_dialog", "verification_failed", "Filename could not be verified.")
             if not sv.ok:
                 return sv.model_copy(update={"action": "file_dialog"})
-            try:
-                # id "1" is the default Open/Save button (a SplitButton on modern pickers).
-                ok_btn, _ = self._resolve_element_ref(window_id=dlg, automation_id="1")
-            except SnapshotResolutionError:
-                return self._fail("file_dialog", "not_found", "The picker has no Open/Save button.", dialog=dlg)
+            self._gate()
+            if self._find_file_dialog(owner, 0) != dlg:
+                return self._fail("file_dialog", "dialog_not_found", "Picker ownership changed before submit.")
             ck = self.backend.click(store=self.store, element=ok_btn, window_id=dlg, delivery_mode="background")
             if not ck.ok:
                 return ck.model_copy(update={"action": "file_dialog"})
@@ -1285,7 +1284,7 @@ class DesktopRuntime:
                         message=f"Picker accepted '{Path(text).name}' and closed.",
                         details={"dialog": dlg},
                     )
-                confirm = [p for p in self.backend.list_popups(dlg) if p.get("class_name") == "#32770"]
+                confirm = [p for p in self.backend.list_popups(dlg) if p.get("class_name") == "#32770" and p.get("owned")]
                 if confirm:
                     return self._fail(
                         "file_dialog",
@@ -1311,9 +1310,10 @@ class DesktopRuntime:
     def _find_file_dialog(self, owner: str, timeout_sec: float = 8.0) -> str | None:
         deadline = time.monotonic() + timeout_sec
         while True:
-            dialogs = [p for p in self.backend.list_popups(owner) if p.get("class_name") == "#32770"]
+            dialogs = [p for p in self.backend.list_popups(owner) if p.get("class_name") == "#32770" and p.get("owned")]
             if dialogs:
-                dialogs.sort(key=lambda p: not p.get("owned", False))
+                if len(dialogs) != 1:
+                    raise SnapshotResolutionError("ambiguous", "Multiple owned dialogs. Select a single picker first.")
                 return dialogs[0]["window_id"]
             if time.monotonic() >= deadline:
                 return None
@@ -1331,7 +1331,11 @@ class DesktopRuntime:
             "file_dialog": self.file_dialog,
         }
 
-    def _step_handler(self, tool: str) -> Callable[..., tuple[ActionResult, CaptureResult | None]] | None:
+    def _step_handler(self, tool: str) -> Callable[..., Any] | None:
+        if tool == "capture":
+            return self._checkpoint
+        if tool == "focus_window":
+            return self.focus_window
         if tool == "launch_app":
             return self.launch_app
         if tool == "wait_for":
@@ -1342,10 +1346,14 @@ class DesktopRuntime:
         """Drop None values, map shared names per action, and check them against the handler signature."""
         handler = self._step_handler(tool)
         if handler is None:
-            names = ", ".join([*self._action_handlers(), "launch_app", "wait_for"])
+            names = ", ".join([*self._action_handlers(), "launch_app", "focus_window", "capture", "wait_for"])
             return {}, f"Unknown action/tool '{tool}'. Use one of: {names}."
         kw = {k: v for k, v in args.items() if v is not None}
         kw.pop("settle_ms", None)
+        if tool == "set_value" and "text" in kw and "value" in kw:
+            return {}, "Pass only one of text and value."
+        if tool == "drag" and any(k in kw and "from_" + k in kw for k in ("element", "coordinate")):
+            return {}, "Duplicate drag start."
         if tool == "set_value" and "text" in kw:
             kw.setdefault("value", kw.pop("text"))
         if tool == "drag":
@@ -1386,6 +1394,55 @@ class DesktopRuntime:
         finally:
             self._tls.settle_sec = None
 
+    def _preflight(self, tool: str, args: dict[str, Any]) -> str | None:
+        kw, err = self._normalize_args(tool, args)
+        handler = self._step_handler(tool)
+        if err or handler is None:
+            return err
+        types = _step_types(getattr(handler, "__func__", handler))
+        for key, value in kw.items():
+            try:
+                types[key].validate_python(value, strict=True)
+            except ValidationError:
+                return f"Invalid {tool}.{key}."
+            if isinstance(value, str) and not value.strip() and key not in ("text", "value"):
+                return f"{key} cannot be blank."
+            if key.endswith("coordinate") and len(value) != 2:
+                return f"{key} requires [x, y]."
+        settle = args.get("settle_ms")
+        if settle is not None and (type(settle) is not int or not 0 <= settle <= 2000):
+            return "settle_ms must be an integer 0..2000."
+        for key in ("clicks", "amount", "poll_interval_ms", "timeout_ms"):
+            if key in kw and kw[key] <= 0:
+                return f"{key} must be positive."
+        if kw.get("wait_ms", 0) < 0:
+            return "wait_ms must be nonnegative."
+        if kw.get("app") and kw.get("window_id"):
+            return "Specify either app or window_id."
+        if kw.get("tree_change") and any(kw.get(k) for k in ("text", "text_gone", "visual_change", "abort_on")):
+            return "tree_change requires a separate wait."
+        selector = any(kw.get(k) for k in ("element", "name", "role", "automation_id"))
+        if tool in ("click", "hover", "set_value") and not selector and "coordinate" not in kw:
+            return f"{tool} requires a target."
+        if selector and "coordinate" in kw:
+            return "Choose an element or coordinates."
+        if tool == "drag" and any(
+            (f"{end}_element" in kw) == (f"{end}_coordinate" in kw) for end in ("from", "to")
+        ):
+            return "Specify one start and one end for drag."
+        if tool == "file_dialog" and not kw["text"].strip():
+            return "A file path is required."
+        if tool == "type_text" and not kw["text"] and not (kw.get("clear_first") or kw.get("press_enter")):
+            return "Empty typing action."
+        if tool == "press_key":
+            self.safety.check_shortcut(kw["keys"])
+        elif tool == "launch_app":
+            self.safety.check_window_allowed(Path(kw["program"]).name, kw.get("app_hint", ""))
+            self.safety.check_text_input(" ".join([kw["program"], *kw.get("args", [])]))
+        elif tool in ("file_dialog", "type_text", "set_value"):
+            self.safety.check_text_input(kw["value"] if tool == "set_value" else kw["text"])
+        return None
+
     def _validate_steps(
         self, steps: list[Any], offset: int = 0
     ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
@@ -1407,11 +1464,27 @@ class DesktopRuntime:
                     args = dict(raw_args or {})
                     if tool == "act":
                         tool = args.pop("action", None)
-                    _, err = self._normalize_args(str(tool), args)
+                    try:
+                        err = self._preflight(str(tool), args)
+                    except SafetyViolation as exc:
+                        return parsed, {"step": idx, "tool": tool, "ok": False, "code": exc.code, "message": exc.message}
             if err:
                 return parsed, {"step": idx, "tool": tool, "ok": False, "code": "invalid_args", "message": err}
             parsed.append((str(tool), args))
         return parsed, None
+
+    def _checkpoint(self, window_id: str | None = None, app: str | None = None) -> ActionResult:
+        """Observe locally without advancing the model's diff baseline or expiring its handles."""
+        try:
+            wid = self._resolve_window_id(app=app, window_id=window_id)
+            view = self.backend.capture(store=SnapshotStore(), window_id=wid, mode="ax", max_elements=DEFAULT_MAX_ELEMENTS)
+        except (SafetyViolation, SnapshotResolutionError) as exc:
+            return self._fail("capture", exc.code, exc.message)
+        if not view.ok or not view.window or view.window.window_id != wid:
+            return self._fail("capture", view.code or "observation_required", "Checkpoint could not verify the target.")
+        self.safety.record_capture()
+        return ActionResult(ok=True, action="capture", effect="confirmed", verified=True,
+                            message="Observed.", details={"window": {"window_id": wid}})
 
     def _run_one_step(
         self, idx: int, tool: str, args: dict[str, Any], inferred_win: str | None
@@ -1436,7 +1509,11 @@ class DesktopRuntime:
 
         self._tls.last_window_id = None
         try:
-            if tool == "launch_app":
+            if tool in ("focus_window", "capture"):
+                args.pop("capture_after", None)
+                handler = self.focus_window if tool == "focus_window" else self._checkpoint
+                res = handler(**self._normalize_args(tool, args)[0])
+            elif tool == "launch_app":
                 res, _ = self.launch_app(**self._normalize_args(tool, args)[0])
             elif tool == "wait_for":
                 res, _ = self.wait_for(**self._normalize_args(tool, args)[0])
@@ -1445,7 +1522,7 @@ class DesktopRuntime:
         except TypeError as exc:
             res = self._fail(tool, "invalid_args", str(exc))
 
-        if res.ok and isinstance(res.details.get("window"), dict) and (tool == "launch_app" or inferred_win is None):
+        if res.ok and isinstance(res.details.get("window"), dict) and (tool in ("launch_app", "focus_window") or inferred_win is None):
             inferred_win = res.details["window"].get("window_id") or inferred_win
         elif res.ok and inferred_win is None:
             inferred_win = getattr(self._tls, "last_window_id", None) or inferred_win
@@ -1457,10 +1534,14 @@ class DesktopRuntime:
                 "ok": True,
                 "effect": res.effect,
                 "verified": res.verified,
-                "message": res.message,
             }
+            if not res.verified:
+                entry["message"] = res.message
             if res.details:
-                entry["details"] = res.details
+                details = dict(res.details)
+                if isinstance(details.get("window"), dict) and details["window"].get("window_id"):
+                    details["window"] = {"window_id": details["window"]["window_id"]}
+                entry["details"] = details
         else:
             entry = _with_recovery({"step": idx, "tool": tool, **res.model_dump(exclude_none=True)})
         return entry, res.ok, inferred_win
@@ -1519,6 +1600,7 @@ class DesktopRuntime:
             summary = {
                 "ok": False,
                 "completed_steps": 0,
+                "attempted_steps": 0,
                 "total_steps": len(steps),
                 "stopped_at": error["step"],
                 "message": "Batch rejected before any input was sent.",
@@ -1538,7 +1620,8 @@ class DesktopRuntime:
 
         summary: dict[str, Any] = {
             "ok": stopped_at is None,
-            "completed_steps": len(results),
+            "completed_steps": len(results) if stopped_at is None else stopped_at,
+            "attempted_steps": len(results),
             "total_steps": len(steps),
             "stopped_at": stopped_at,
             "results": results,
@@ -1595,11 +1678,16 @@ class DesktopRuntime:
             return _reply({"ok": False, "code": "invalid_args", "message": f"Cannot read ledger_file: {exc}"})
         if ledger is None:
             ledger = {"plan_sha256": sha, "next": 0, "pending": None, "window_id": window_id}
-        elif ledger.get("plan_sha256") != sha:
+        elif not isinstance(ledger, dict) or ledger.get("plan_sha256") != sha:
             return _reply({"ok": False, "code": "ledger_mismatch", "message": "ledger_file belongs to a different plan."})
 
-        if ledger.get("pending") is not None:
-            pending = int(ledger["pending"])
+        position, pending = ledger.get("next"), ledger.get("pending")
+        if type(position) is not int or not 0 <= position <= len(plan) or (
+            pending is not None and (type(pending) is not int or pending != position or pending >= len(plan))
+        ):
+            return _reply({"ok": False, "code": "invalid_args", "message": "Invalid ledger position."})
+
+        if pending is not None:
             if resolve_pending == "landed":
                 ledger["next"] = pending + 1
             elif resolve_pending == "none":
@@ -1615,11 +1703,11 @@ class DesktopRuntime:
                 )
             ledger["pending"] = None
 
-        start = int(ledger.get("next", 0))
+        start = ledger["next"]
         parsed, error = self._validate_steps(plan[start:], offset=start)
         if error is not None:
             message = f"Plan rejected before any input: step {error['step']}: {error['message']}"
-            return _reply({"ok": False, "code": "invalid_args", "message": message})
+            return _reply({"ok": False, "code": error["code"], "message": message})
 
         try:
             self._write_ledger(ledger_path, ledger)
@@ -1632,6 +1720,20 @@ class DesktopRuntime:
         failure: dict[str, Any] | None = None
         for offset, (tool, args) in enumerate(parsed[:budget]):
             idx = start + offset
+            # Checkpoint before marking input pending. Intermediate AX stays local.
+            if tool != "capture" and self.safety.mutations_since_capture and (
+                (offset and offset % MAX_BATCH_STEPS == 0)
+                or self.safety.mutations_since_capture >= self.safety.config.max_mutations_without_capture
+            ):
+                checkpoint_win = inferred_win or args.get("window_id")
+                if not checkpoint_win:
+                    failure = {"step": idx, "code": "observation_required", "message": "No checkpoint window."}
+                    break
+                view = self._checkpoint(window_id=checkpoint_win)
+                if not view.ok:
+                    failure = {"step": idx, "code": view.code or "observation_required",
+                               "message": "Checkpoint could not verify the target window."}
+                    break
             ledger["pending"] = idx
             self._write_ledger(ledger_path, ledger)
             entry, ok, inferred_win = self._run_one_step(idx, tool, args, inferred_win)
@@ -1672,7 +1774,7 @@ def create_server(
     runtime = DesktopRuntime(backend=backend, safety=safety, store=store)
     mcp = MCPServer(
         name="system-operator",
-        version="1.1.0",
+        version=__version__,
         instructions=SERVER_INSTRUCTIONS,
     )
 
@@ -1681,10 +1783,10 @@ def create_server(
     def timed(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             result = fn(*args, **kwargs)
             ok, code = _outcome(result)
-            timings.record(fn.__name__, kwargs.get("action"), ok, code, t0, time.monotonic())
+            timings.record(fn.__name__, kwargs.get("action"), ok, code, t0, time.perf_counter())
             return result
 
         return wrapper
@@ -1771,9 +1873,9 @@ def create_server(
         capture_mode: CaptureMode | None = None,
         settle_ms: int | None = None,
     ) -> CallToolResult:
-        """Do one UI action on a target: element handle ('s1:4'), or name/automation_id/role (+window_id/app), or coordinate [x,y] (coordinate_space='image' = pixels of the last som/vision capture).
-        Actions: click(button, clicks) | type_text(text, clear_first, press_enter) | press_key(keys, e.g. 'ctrl+s') | set_value(text) | scroll(direction, amount, until_text) | drag(element/coordinate -> to_element/to_coordinate) | hover | file_dialog(text=full path; fills an open Open/Save picker of window_id/app).
-        Returns the result plus capture_after: only the elements that changed (unchanged handles stay valid). Omitted args use each action's defaults (background delivery first)."""
+        """Target an element handle, name/automation_id/role in a window, or [x,y] (image pixels need a screenshot).
+        Background first. Use text for typing, set_value or a full file_dialog path. Drag to to_element/to_coordinate.
+        Read capture_after before recapturing. Set capture_after=false to skip or settle_ms=0..2000 to adjust delay."""
         res, fu = runtime.act(
             action,
             {
@@ -1882,7 +1984,8 @@ def create_server(
         resolve_pending: Literal["landed", "none"] | None = None,
     ) -> CallToolResult:
         """Run up to 15 steps in one call (all validated before any input), stopping at the first failure, then observe once.
-        Step: {"tool": <act action> | "launch_app" | "wait_for", "args": {...}}.
+        Steps use {tool, args}. Use act actions, launch_app, focus_window, local AX capture or wait_for (text/text_gone).
+        Only the final view is returned. Use observe_after=false if unnecessary.
         Long jobs: write the steps (JSON array) to plan_file and pass ledger_file; each call runs checkpoint_every*15 steps and resumes from the ledger."""
         return runtime.run_steps(
             steps=steps,

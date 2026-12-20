@@ -10,10 +10,12 @@ build/
 .pytest_cache/
 .ruff_cache/
 
-# Local test suite
-server/tests/
+# local output 
+server/tests/*
+!server/tests/test_*.py
 
 # Local test artifacts & screenshots
+tests/
 *.png
 *.jpg
 !assets/*.png

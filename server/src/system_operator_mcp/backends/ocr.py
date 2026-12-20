@@ -28,9 +28,8 @@ def _recognize(img: Image.Image) -> list[dict[str, Any]] | None:
     if scale != 1:
         img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
     rgba = img.convert("RGBA")
-    r, g, b, a = rgba.split()
     writer = DataWriter()
-    writer.write_bytes(Image.merge("RGBA", (b, g, r, a)).tobytes())
+    writer.write_bytes(rgba.tobytes("raw", "BGRA"))
     bitmap = SoftwareBitmap.create_copy_from_buffer(
         writer.detach_buffer(), BitmapPixelFormat.BGRA8, rgba.width, rgba.height, BitmapAlphaMode.PREMULTIPLIED
     )

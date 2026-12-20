@@ -128,9 +128,7 @@ class BatchStep(BaseModel):
     """Single step inside run_steps batch execution."""
 
     tool: str = Field(
-        description=(
-            "click, type_text, press_key, set_value, scroll, drag, hover, launch_app, or wait_for."
-        )
+        description="Act action, launch_app, focus_window, capture (local AX) or wait_for.",
     )
     args: dict[str, Any] = Field(
         default_factory=dict,

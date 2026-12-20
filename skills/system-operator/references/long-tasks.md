@@ -30,7 +30,7 @@ Steps without `window_id`/`app`/`element` run in the window of the first targete
 {"plan_file": "D:\\work\\steps.json", "ledger_file": "D:\\work\\ledger.json", "window_id": "0x1A2B", "checkpoint_every": 4}
 ```
 
-- Each call runs up to `checkpoint_every × 15` steps, then returns one observation. Look at it. If it's right, call again with the same two files to continue. `next_step` and `done` report progress.
+- Each call runs up to `checkpoint_every × 15` steps, with local AX checkpoints every 15 steps or sooner if required by the action limit, then returns one observation. Look at it. If it's right, call again with the same two files to continue. `next_step` and `done` report progress.
 - The ledger records progress after every step. If a run is interrupted mid-step, the next call returns `plan_step_unconfirmed` instead of guessing. Capture the app, then pass `resolve_pending="landed"` (the step took effect) or `"none"` (it did not).
 - A changed plan needs a new ledger file (`ledger_mismatch`).
 - On a failed step the run stops there. Fix the cause in the app, then call again to retry from `next_step`.

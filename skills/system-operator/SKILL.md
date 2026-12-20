@@ -8,7 +8,7 @@ description: >-
 
 # System Operator
 
-Drive native Windows apps without stealing the user's mouse or focus unless needed. Fewer calls = faster: batch known steps, and read the diff each action returns instead of capturing again.
+Drive native Windows apps without stealing the user's mouse or focus unless needed. Each of your turns costs seconds; each action costs a fraction of one. So aim for two calls on simple tasks: `launch_app` (or `capture`) to see the window, then one `run_steps` with the whole known sequence. Read the diff each action returns instead of capturing again.
 
 ## Route first
 
@@ -21,9 +21,10 @@ Drive native Windows apps without stealing the user's mouse or focus unless need
 1. **Look once:** `capture(app="Notepad")` (default `mode="ax"`, 60 elements, onscreen only). Lines look like `[s1:7] Button 'Save' id=saveBtn (pat=invoke) @(x,y,w,h)`. Narrow big trees with `query="..."`; a query that matches a group or panel label also returns that section's controls. If `truncated`, add `query` or raise `max_elements` (≤500) / `max_depth` (≤32). For canvas or game windows with no elements, `ocr=True` adds text lines read from pixels (image coordinates) without sending the image.
 2. **Act:** `act(action=..., element="s1:7")` or target by `name=` / `automation_id=` / `role=` plus `window_id`/`app`.
    - `click` (`button`, `clicks`) · `type_text` (`text`, `clear_first`, `press_enter`; long text is pasted automatically) · `press_key` (`keys="ctrl+s"`) · `set_value` (`text`) · `scroll` (`direction`, `amount`, `until_text`) · `drag` (`element`/`coordinate` → `to_element`/`to_coordinate`) · `hover`
-   - `file_dialog` (`text`=full path, `window_id` of the app): fills an already-open Open/Save picker and confirms it. Click the app's Open/Save/Browse button first; both can share one `run_steps`. An overwrite prompt is never accepted for you (`confirm_required`).
-3. **Read the result:** every `act` returns `capture_after`, a diff with only the changed elements. Unchanged handles stay valid. `note: "No element changes..."` after a click means it probably did nothing, so escalate (below) instead of repeating it.
-4. **Batch what you already know:** `run_steps` runs up to 15 steps in one call and observes once at the end:
+   - `type_text` and `set_value` focus their target themselves. Never click a field first just to focus it.
+   - `file_dialog` (`text`=full path, `window_id` of the app): fills an Open/Save picker and confirms it, waiting up to 8 s for the picker to appear. So the step that opens it (Ctrl+S, Ctrl+O, or the app's Save/Browse button) and `file_dialog` belong in the same `run_steps`. An overwrite prompt is never accepted for you (`confirm_required`).
+3. **Read the result.** Use the returned `capture_after` diff when available. For slow apps use `wait_for(text=...)` or `settle_ms` (0–2000) before deciding a click failed. Use `capture_after=False` when no view is needed.
+4. **Batch what you already know:** `run_steps` runs up to 15 steps with one final view. Use `wait_for` to check results before continuing, `focus_window` to switch targets and `capture` for a local AX checkpoint. Skip the final view with `observe_after=False` when appropriate.
    ```json
    {"steps": [
      {"tool": "launch_app", "args": {"program": "calc.exe", "app_hint": "Calculator"}},
@@ -34,7 +35,15 @@ Drive native Windows apps without stealing the user's mouse or focus unless need
      {"tool": "click", "args": {"name": "Equals"}}
    ], "query": "Display is"}
    ```
-   Step `tool` is any `act` action name, `launch_app`, or `wait_for`. Every step is checked before any input is sent. Batch only static UIs. After typing into a search box, look before you click a result, because results are often renamed or reordered. For dozens to hundreds of steps, use a plan file: [references/long-tasks.md](references/long-tasks.md).
+   Type, save and name the file in one call, using the editor handle from the `launch_app` capture:
+   ```json
+   {"steps": [
+     {"tool": "type_text", "args": {"element": "s1:5", "text": "hello"}},
+     {"tool": "press_key", "args": {"keys": "ctrl+s"}},
+     {"tool": "file_dialog", "args": {"text": "C:\\Users\\me\\Desktop\\test.txt"}}
+   ]}
+   ```
+   Static arguments are checked before input. Once you have seen the window, a known sequence (type, save, fill a dialog, press fixed buttons) is safe to batch, even in an app new to you. Split the batch only where the next step depends on what appears: after typing into a search box, look before you click a result, because results are often renamed or reordered. For dozens to hundreds of steps, use a plan file: [references/long-tasks.md](references/long-tasks.md).
 5. **Wait, don't sleep:** `wait_for(window_id=..., text=... | text_gone=... | visual_change=True | tree_change=True, abort_on="Failed,Cancelled", timeout_ms=...)`. It returns the window's changes too. Use `tree_change=True` when you don't know what will appear.
 
 `launch_app` keeps the app in the background and returns its first capture. Always pass `app` or `window_id`; without either, you act on whatever window is in front.
